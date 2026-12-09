@@ -10,7 +10,8 @@ from pymongo.errors import DuplicateKeyError
 
 from app.core.exceptions import ConflictError
 from app.repositories.store import InMemoryStore
-from app.schemas.academic import TestRecord, TestResultRecord
+from app.schemas.ai import AIDraftRecord, AIUsageRecord, LeadScoreRecord, RetentionInsightRecord
+from app.schemas.academic import PerformancePoint, TestRecord, TestResultRecord
 from app.schemas.activity import ActivityRecord
 from app.schemas.attendance import AttendanceEntryRecord, AttendanceSessionRecord
 from app.schemas.auth import UserRecord
@@ -276,6 +277,7 @@ class MongoStore(InMemoryStore):
     def __init__(self, *, mongodb_url: str, database_name: str) -> None:
         self.client = MongoClient(mongodb_url, appname="Mentora", tz_aware=True)
         self._fee_lock = threading.RLock()
+        self._ai_lock = threading.RLock()
         database = self.client[database_name]
         self._users_by_id = MongoRecordMap(database["users"], UserRecord)
         self._user_ids_by_email = MongoValueMap(database["user_email_index"])
@@ -307,6 +309,15 @@ class MongoStore(InMemoryStore):
         )
         self._fees_by_id = MongoRecordMap(database["fees"], FeeRecord)
         self._payments_by_id = MongoRecordMap(database["payments"], PaymentRecord)
+        self._ai_scores_by_id = MongoRecordMap(
+            database["ai_lead_scores"], LeadScoreRecord
+        )
+        self._ai_drafts_by_id = MongoRecordMap(database["ai_email_drafts"], AIDraftRecord)
+        self._ai_retention_insights_by_id = MongoRecordMap(
+            database["ai_retention_insights"], RetentionInsightRecord
+        )
+        self._ai_usage_by_id = MongoRecordMap(database["ai_usage"], AIUsageRecord)
+        self._ai_usage_windows = MongoValueMap(database["ai_usage_windows"])
 
         self._users_by_id.collection.create_index("email", unique=True)
         for collection_name in (
@@ -322,8 +333,40 @@ class MongoStore(InMemoryStore):
             "test_results",
             "fees",
             "payments",
+            "ai_lead_scores",
+            "ai_email_drafts",
+            "ai_retention_insights",
+            "ai_usage",
         ):
             database[collection_name].create_index("organization_id")
+        for collection_name, resource_field in (
+            ("ai_lead_scores", "lead_id"),
+            ("ai_email_drafts", "lead_id"),
+            ("ai_email_drafts", "student_id"),
+            ("ai_retention_insights", "student_id"),
+        ):
+            database[collection_name].create_index(
+                [("organization_id", 1), (resource_field, 1)]
+            )
+        for collection_name, date_field in (
+            ("ai_lead_scores", "created_at"),
+            ("ai_email_drafts", "created_at"),
+            ("ai_retention_insights", "generated_at"),
+            ("ai_usage", "requested_at"),
+            ("attendance_sessions", "session_date"),
+            ("tests", "test_date"),
+        ):
+            database[collection_name].create_index(
+                [("organization_id", 1), (date_field, -1)]
+            )
+        for resource_field in ("lead_id", "student_id", "status"):
+            database["ai_email_drafts"].create_index(
+                [
+                    ("organization_id", 1),
+                    (resource_field, 1),
+                    ("created_at", -1),
+                ]
+            )
         database["attendance_entries"].create_index(
             [("session_id", 1), ("student_id", 1)], unique=True
         )
@@ -359,6 +402,194 @@ class MongoStore(InMemoryStore):
             database[collection_name].create_index(
                 [("organization_id", 1), (date_field, 1)]
             )
+
+    def reserve_ai_usage_slot(
+        self, *, org_id: str, month: str, limit: int
+    ) -> bool:
+        collection = self._ai_usage_windows.collection
+        key = _mongo_key((org_id, month))
+        try:
+            result = collection.update_one(
+                {"_id": key, "value": {"$lt": limit}},
+                {"$inc": {"value": 1}},
+            )
+            if result.matched_count:
+                return True
+            result = collection.update_one(
+                {"_id": key},
+                {"$setOnInsert": {"value": 1}},
+                upsert=True,
+            )
+            return result.upserted_id is not None
+        except DuplicateKeyError:
+            return False
+
+    def get_ai_usage_count(self, *, org_id: str, month: str) -> int:
+        return self._ai_usage_windows.get((org_id, month), 0)
+
+    def claim_ai_draft_for_sending(
+        self, *, draft_id: str, org_id: str
+    ) -> AIDraftRecord:
+        result = self._ai_drafts_by_id.collection.update_one(
+            {
+                "_id": draft_id,
+                "organization_id": org_id,
+                "status": "approved",
+            },
+            {"$set": {"status": "sending"}},
+        )
+        if result.modified_count == 0:
+            self.get_ai_draft_for_org(draft_id=draft_id, org_id=org_id)
+            raise ConflictError("Only an approved email draft can be sent.")
+        return self.get_ai_draft_for_org(draft_id=draft_id, org_id=org_id)
+
+    def list_ai_drafts_for_org(
+        self,
+        *,
+        org_id: str,
+        lead_id: str | None = None,
+        student_id: str | None = None,
+        status_filter: str | None = None,
+        limit: int = 50,
+    ) -> list[AIDraftRecord]:
+        if lead_id:
+            self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        if student_id:
+            self.get_student_public_for_org(student_id=student_id, org_id=org_id)
+        query: dict[str, Any] = {"organization_id": org_id}
+        if lead_id:
+            query["lead_id"] = lead_id
+        if student_id:
+            query["student_id"] = student_id
+        if status_filter:
+            query["status"] = status_filter
+        documents = (
+            self._ai_drafts_by_id.collection.find(query)
+            .sort("created_at", -1)
+            .limit(limit)
+        )
+        records = []
+        for document in documents:
+            document["id"] = document.pop("_id")
+            records.append(AIDraftRecord.model_validate(document))
+        return records
+
+    def list_ai_retention_insights_for_org(
+        self, *, org_id: str, limit: int = 100
+    ) -> list[RetentionInsightRecord]:
+        documents = self._ai_retention_insights_by_id.collection.find(
+            {"organization_id": org_id}
+        ).sort("generated_at", -1).limit(limit)
+        records = []
+        for document in documents:
+            document["id"] = document.pop("_id")
+            records.append(RetentionInsightRecord.model_validate(document))
+        return records
+
+    def get_retention_student_data(
+        self,
+        *,
+        org_id: str,
+        student_ids: list[str],
+        from_date: date,
+        to_date: date,
+    ) -> dict[str, tuple[list[tuple[date, str]], list[PerformancePoint]]]:
+        student_ids = list(dict.fromkeys(student_ids))
+        result: dict[str, tuple[list[tuple[date, str]], list[PerformancePoint]]] = {
+            student_id: ([], []) for student_id in student_ids
+        }
+        if not student_ids:
+            return result
+        date_filter = {
+            "$gte": _bson_value(from_date),
+            "$lte": _bson_value(to_date),
+        }
+        sessions = list(
+            self._attendance_sessions_by_id.collection.find(
+                {
+                    "organization_id": org_id,
+                    "session_date": date_filter,
+                },
+                {"session_date": 1},
+            )
+        )
+        session_dates = {
+            session["_id"]: session["session_date"].date()
+            for session in sessions
+        }
+        attendance: dict[str, list[tuple[date, str]]] = {
+            student_id: [] for student_id in student_ids
+        }
+        if session_dates:
+            entries = self._attendance_entries_by_id.collection.find(
+                {
+                    "organization_id": org_id,
+                    "student_id": {"$in": student_ids},
+                    "session_id": {"$in": list(session_dates)},
+                },
+                {"student_id": 1, "session_id": 1, "status": 1},
+            )
+            for entry in entries:
+                session_date = session_dates.get(entry["session_id"])
+                if session_date is not None:
+                    attendance[entry["student_id"]].append(
+                        (session_date, entry["status"])
+                    )
+
+        tests = list(
+            self._tests_by_id.collection.find(
+                {"organization_id": org_id, "test_date": date_filter},
+                {"title": 1, "test_date": 1, "max_marks": 1},
+            )
+        )
+        test_by_id = {test["_id"]: test for test in tests}
+        performance: dict[
+            str, list[tuple[date, datetime, PerformancePoint]]
+        ] = {student_id: [] for student_id in student_ids}
+        if test_by_id:
+            results = self._test_results_by_id.collection.find(
+                {
+                    "organization_id": org_id,
+                    "student_id": {"$in": student_ids},
+                    "test_id": {"$in": list(test_by_id)},
+                },
+                {
+                    "student_id": 1,
+                    "test_id": 1,
+                    "marks": 1,
+                    "percentage": 1,
+                    "recorded_at": 1,
+                },
+            )
+            for result_document in results:
+                test = test_by_id.get(result_document["test_id"])
+                if test is None:
+                    continue
+                test_date = test["test_date"].date()
+                performance[result_document["student_id"]].append(
+                    (
+                        test_date,
+                        result_document["recorded_at"],
+                        PerformancePoint(
+                            test_id=result_document["test_id"],
+                            test_title=test["title"],
+                            test_date=test_date,
+                            marks=result_document["marks"],
+                            max_marks=test["max_marks"],
+                            percentage=result_document["percentage"],
+                        ),
+                    )
+                )
+        for student_id in student_ids:
+            ordered_performance = sorted(
+                performance[student_id],
+                key=lambda item: (item[0], item[1]),
+            )
+            result[student_id] = (
+                sorted(attendance[student_id], reverse=True),
+                [item[2] for item in ordered_performance[-6:]],
+            )
+        return result
 
     def _analytics_records(
         self,

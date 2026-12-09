@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AppLayout } from './components/AppLayout'
 import { AcademicsPage } from './pages/AcademicsPage'
+import { AIAssistantPage } from './pages/AIAssistantPage'
 import { AttendancePage } from './pages/AttendancePage'
 import { BatchesPage } from './pages/BatchesPage'
 import { ProtectedRoute } from './components/ProtectedRoute'
@@ -29,6 +30,7 @@ function App() {
 
           <Route element={<ProtectedRoute />}>
             <Route element={<AppLayout />}>
+              <Route path="/ai" element={<AIAssistantPage />} />
               <Route path="/dashboard" element={<DashboardPage />} />
               <Route path="/contacts" element={<ContactsPage />} />
               <Route path="/contacts/:contactId" element={<ContactDetailPage />} />

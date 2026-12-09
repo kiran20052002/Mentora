@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
+import { AIEmailDraft } from '../components/AIEmailDraft'
 import { ActivityTimeline } from '../components/ActivityTimeline'
 import { StageBadge } from '../components/StageBadge'
 import { useAuth } from '../context/AuthContext'
@@ -21,19 +22,31 @@ export function LeadDetailPage() {
   const [transitioning, setTransitioning] = useState(false)
   const [converting, setConverting] = useState(false)
   const [convertedStudent, setConvertedStudent] = useState(null)
+  const [leadScore, setLeadScore] = useState(null)
+  const [scoreOverride, setScoreOverride] = useState('')
+  const [scoreReason, setScoreReason] = useState('')
+  const [scoreBusy, setScoreBusy] = useState(false)
+  const [emailDraft, setEmailDraft] = useState(null)
 
   const loadData = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
-      const [leadData, activityData] = await Promise.all([
+      const [leadData, activityData, scoreData, draftData] = await Promise.all([
         apiRequest(`/leads/${leadId}`, { token }),
         apiRequest(`/leads/${leadId}/activities`, { token }),
+        apiRequest(`/ai/leads/${leadId}/score`, { token }).catch((err) => {
+          if (err.status === 404) return null
+          throw err
+        }),
+        apiRequest(`/ai/drafts?lead_id=${encodeURIComponent(leadId)}`, { token }),
       ])
       setLead(leadData)
       setTargetStage(leadData.stage)
       setLostReason(leadData.lost_reason || '')
       setActivities(activityData)
+      setLeadScore(scoreData)
+      setEmailDraft(draftData[0] || null)
     } catch (err) {
       setError(err.message || 'Failed to load lead details.')
     } finally {
@@ -96,6 +109,86 @@ export function LeadDetailPage() {
       setError(err.message || 'Failed to convert lead to student.')
     } finally {
       setConverting(false)
+    }
+  }
+
+  const handleScore = async () => {
+    setError('')
+    setScoreBusy(true)
+    try {
+      setLeadScore(await apiRequest(`/ai/leads/${leadId}/score`, {
+        method: 'POST',
+        token,
+      }))
+    } catch (err) {
+      setError(err.message || 'Failed to calculate lead score.')
+    } finally {
+      setScoreBusy(false)
+    }
+  }
+
+  const handleScoreExplanation = async () => {
+    setError('')
+    setScoreBusy(true)
+    try {
+      setLeadScore(await apiRequest(`/ai/leads/${leadId}/score/explanation`, {
+        method: 'POST',
+        token,
+      }))
+    } catch (err) {
+      setError(err.message || 'Failed to explain lead score.')
+    } finally {
+      setScoreBusy(false)
+    }
+  }
+
+  const handleScoreOverride = async (event) => {
+    event.preventDefault()
+    if (!leadScore) return
+    setScoreBusy(true)
+    setError('')
+    try {
+      setLeadScore(await apiRequest(`/ai/leads/${leadId}/score/override`, {
+        method: 'POST',
+        token,
+        body: { score: Number(scoreOverride), reason: scoreReason },
+      }))
+    } catch (err) {
+      setError(err.message || 'Failed to override lead score.')
+    } finally {
+      setScoreBusy(false)
+    }
+  }
+
+  const handleScoreDismiss = async () => {
+    if (!leadScore) return
+    setScoreBusy(true)
+    setError('')
+    try {
+      setLeadScore(await apiRequest(`/ai/leads/${leadId}/score/dismiss`, {
+        method: 'POST',
+        token,
+        body: { reason: scoreReason },
+      }))
+    } catch (err) {
+      setError(err.message || 'Failed to dismiss lead score.')
+    } finally {
+      setScoreBusy(false)
+    }
+  }
+
+  const handleFollowUpDraft = async () => {
+    setScoreBusy(true)
+    setError('')
+    try {
+      setEmailDraft(await apiRequest(`/ai/leads/${leadId}/follow-up/drafts`, {
+        method: 'POST',
+        token,
+      }))
+    } catch (err) {
+      setError(err.message || 'Failed to create a follow-up draft.')
+    } finally {
+      setScoreBusy(false)
     }
   }
 
@@ -226,6 +319,104 @@ export function LeadDetailPage() {
 
           <div className="rounded-2xl bg-white p-6 shadow-sm border border-slate-200 space-y-3">
             <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+              Lead scoring
+            </h2>
+            <p className="text-xs text-slate-500">
+              Transparent rule-based recommendation; not a validated prediction.
+            </p>
+            {leadScore ? (
+              <>
+                <p className="text-lg font-bold text-indigo-700">
+                  {leadScore.score}/100
+                  {leadScore.rule_score !== leadScore.score ? (
+                    <span className="ml-2 text-xs font-medium text-slate-500">
+                      rule score {leadScore.rule_score}
+                    </span>
+                  ) : null}
+                </p>
+                <p className="text-xs text-slate-600">Status: {leadScore.state}</p>
+                {leadScore.explanation ? (
+                  <p className="text-sm text-slate-700">{leadScore.explanation}</p>
+                ) : null}
+                <details className="text-xs text-slate-600">
+                  <summary className="cursor-pointer font-medium">Scoring factors</summary>
+                  <dl className="mt-2 space-y-1">
+                    {Object.entries(leadScore.factors).map(([name, value]) => (
+                      <div key={name} className="flex justify-between gap-2">
+                        <dt>{name.replaceAll('_', ' ')}</dt>
+                        <dd className="text-right">{JSON.stringify(value)}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </details>
+                {leadScore.state === 'active' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleScoreExplanation}
+                      disabled={scoreBusy}
+                      className="w-full rounded-lg border border-indigo-200 px-3 py-2 text-xs font-semibold text-indigo-700 disabled:opacity-60"
+                    >
+                      Explain score with AI
+                    </button>
+                    <form onSubmit={handleScoreOverride} className="space-y-2">
+                      <label className="block text-xs font-medium text-slate-700">
+                        Tutor override (0–100)
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          required
+                          value={scoreOverride}
+                          onChange={(event) => setScoreOverride(event.target.value)}
+                          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                        />
+                      </label>
+                      <input
+                        value={scoreReason}
+                        onChange={(event) => setScoreReason(event.target.value)}
+                        required
+                        maxLength={500}
+                        placeholder="Reason for override or dismissal"
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      />
+                      <button
+                        type="submit"
+                        disabled={scoreBusy || scoreOverride === ''}
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-60"
+                      >
+                        Save tutor override
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleScoreDismiss}
+                        disabled={scoreBusy || scoreReason.trim().length < 2}
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-60"
+                      >
+                        Dismiss recommendation
+                      </button>
+                    </form>
+                  </>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    {leadScore.override_reason || 'Recommendation dismissed by tutor.'}
+                  </p>
+                )}
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={handleScore}
+                disabled={scoreBusy}
+                className="w-full rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
+              >
+                Calculate rule-based score
+              </button>
+            )}
+          </div>
+
+          <div className="rounded-2xl bg-white p-6 shadow-sm border border-slate-200 space-y-3">
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
               Enrollment
             </h2>
             {convertedStudent ? (
@@ -256,6 +447,25 @@ export function LeadDetailPage() {
             onAddActivity={handleAddActivity}
             loading={false}
           />
+          <div className="mt-6 space-y-3">
+            <button
+              type="button"
+              onClick={handleFollowUpDraft}
+              disabled={scoreBusy}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
+            >
+              Draft follow-up email
+            </button>
+            {emailDraft ? (
+              <AIEmailDraft
+                key={emailDraft.id}
+                draft={emailDraft}
+                token={token}
+                onChange={setEmailDraft}
+                onError={setError}
+              />
+            ) : null}
+          </div>
         </div>
       </div>
     </div>

@@ -13,6 +13,7 @@ from app.core.exceptions import (
 )
 from app.schemas.activity import ActivityCreateRequest, ActivityRecord
 from app.schemas.activity import ActivityPublic
+from app.schemas.ai import AIDraftRecord, AIUsageRecord, LeadScoreRecord, RetentionInsightRecord
 from app.schemas.analytics import (
     AnalyticsReport,
     AnalyticsReportType,
@@ -125,6 +126,12 @@ class InMemoryStore:
         self._fees_by_id: dict[str, FeeRecord] = {}
         self._payments_by_id: dict[str, PaymentRecord] = {}
         self._fee_lock = threading.RLock()
+        self._ai_scores_by_id: dict[str, LeadScoreRecord] = {}
+        self._ai_drafts_by_id: dict[str, AIDraftRecord] = {}
+        self._ai_retention_insights_by_id: dict[str, RetentionInsightRecord] = {}
+        self._ai_usage_by_id: dict[str, AIUsageRecord] = {}
+        self._ai_usage_windows: dict[tuple[str, str], int] = {}
+        self._ai_lock = threading.RLock()
 
     def reset(self) -> None:
         """Clear all stored records (used for test isolation)."""
@@ -148,6 +155,11 @@ class InMemoryStore:
         self._test_result_ids_by_test_student.clear()
         self._fees_by_id.clear()
         self._payments_by_id.clear()
+        self._ai_scores_by_id.clear()
+        self._ai_drafts_by_id.clear()
+        self._ai_retention_insights_by_id.clear()
+        self._ai_usage_by_id.clear()
+        self._ai_usage_windows.clear()
 
     # --- Users & Organizations ---
 
@@ -936,6 +948,7 @@ class InMemoryStore:
         org_id: str,
         lifecycle_status: str | None = None,
         search: str | None = None,
+        limit: int | None = None,
     ) -> list[StudentPublic]:
         records = [
             s for s in self._students_by_id.values() if s.organization_id == org_id
@@ -952,6 +965,8 @@ class InMemoryStore:
                 or q in s.subject.lower()
             ]
         records.sort(key=lambda s: s.enrolled_at, reverse=True)
+        if limit is not None:
+            records = records[:limit]
         return [self._to_student_public(s) for s in records]
 
     def get_student_public_for_org(
@@ -1756,6 +1771,235 @@ class InMemoryStore:
             collected_revenue=round(collected, 2),
             outstanding_fees=round(outstanding, 2),
         )
+
+    # --- AI-assisted CRM ---
+
+    def create_ai_lead_score(self, record: LeadScoreRecord) -> LeadScoreRecord:
+        self.get_lead_for_org(lead_id=record.lead_id, org_id=record.organization_id)
+        with self._ai_lock:
+            self._ai_scores_by_id[record.id] = record
+        return record
+
+    def get_ai_lead_score_for_org(
+        self, *, score_id: str, org_id: str
+    ) -> LeadScoreRecord:
+        record = self._ai_scores_by_id.get(score_id)
+        if record is None:
+            raise NotFoundError("Lead score not found.")
+        if record.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this lead score.")
+        self.get_lead_for_org(lead_id=record.lead_id, org_id=org_id)
+        return record
+
+    def get_retention_student_data(
+        self,
+        *,
+        org_id: str,
+        student_ids: list[str],
+        from_date: date,
+        to_date: date,
+    ) -> dict[str, tuple[list[tuple[date, str]], list[PerformancePoint]]]:
+        student_id_set = set(student_ids)
+        attendance: dict[str, list[tuple[date, str]]] = {
+            student_id: [] for student_id in student_ids
+        }
+        performance: dict[str, list[tuple[datetime, PerformancePoint]]] = {
+            student_id: [] for student_id in student_ids
+        }
+        for entry in self._attendance_entries_by_id.values():
+            if (
+                entry.organization_id != org_id
+                or entry.student_id not in student_id_set
+            ):
+                continue
+            session = self._attendance_sessions_by_id.get(entry.session_id)
+            if session and from_date <= session.session_date <= to_date:
+                attendance[entry.student_id].append(
+                    (session.session_date, entry.status)
+                )
+        for result in self._test_results_by_id.values():
+            if (
+                result.organization_id != org_id
+                or result.student_id not in student_id_set
+            ):
+                continue
+            test = self._tests_by_id.get(result.test_id)
+            if test is None or not from_date <= test.test_date <= to_date:
+                continue
+            performance[result.student_id].append(
+                (
+                    result.recorded_at,
+                    PerformancePoint(
+                        test_id=test.id,
+                        test_title=test.title,
+                        test_date=test.test_date,
+                        marks=result.marks,
+                        max_marks=test.max_marks,
+                        percentage=result.percentage,
+                    ),
+                )
+            )
+        return {
+            student_id: (
+                sorted(attendance[student_id], reverse=True),
+                [
+                    point
+                    for _, point in sorted(
+                        performance[student_id],
+                        key=lambda item: (item[1].test_date, item[0]),
+                    )[-6:]
+                ],
+            )
+            for student_id in student_ids
+        }
+
+    def get_latest_ai_lead_score_for_org(
+        self, *, lead_id: str, org_id: str
+    ) -> LeadScoreRecord:
+        self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        records = [
+            record
+            for record in self._ai_scores_by_id.values()
+            if record.organization_id == org_id and record.lead_id == lead_id
+        ]
+        if not records:
+            raise NotFoundError("No lead score has been generated.")
+        return max(records, key=lambda record: record.created_at)
+
+    def update_ai_lead_score(self, record: LeadScoreRecord) -> LeadScoreRecord:
+        self.get_ai_lead_score_for_org(
+            score_id=record.id, org_id=record.organization_id
+        )
+        with self._ai_lock:
+            self._ai_scores_by_id[record.id] = record
+        return record
+
+    def create_ai_draft(self, record: AIDraftRecord) -> AIDraftRecord:
+        if record.lead_id:
+            self.get_lead_for_org(lead_id=record.lead_id, org_id=record.organization_id)
+        if record.student_id:
+            student = self.get_student_public_for_org(
+                student_id=record.student_id, org_id=record.organization_id
+            )
+            if record.fee_id:
+                fee = self._get_fee_for_org(
+                    fee_id=record.fee_id, org_id=record.organization_id
+                )
+                if fee.student_id != student.id:
+                    raise AuthorizationError("Fee does not belong to this student.")
+        with self._ai_lock:
+            self._ai_drafts_by_id[record.id] = record
+        return record
+
+    def get_ai_draft_for_org(self, *, draft_id: str, org_id: str) -> AIDraftRecord:
+        record = self._ai_drafts_by_id.get(draft_id)
+        if record is None:
+            raise NotFoundError("AI email draft not found.")
+        if record.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this email draft.")
+        return record
+
+    def list_ai_drafts_for_org(
+        self,
+        *,
+        org_id: str,
+        lead_id: str | None = None,
+        student_id: str | None = None,
+        status_filter: str | None = None,
+        limit: int = 50,
+    ) -> list[AIDraftRecord]:
+        if lead_id:
+            self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        if student_id:
+            self.get_student_public_for_org(student_id=student_id, org_id=org_id)
+        records = [
+            record
+            for record in self._ai_drafts_by_id.values()
+            if record.organization_id == org_id
+            and (lead_id is None or record.lead_id == lead_id)
+            and (student_id is None or record.student_id == student_id)
+            and (status_filter is None or record.status == status_filter)
+        ]
+        records.sort(key=lambda record: record.created_at, reverse=True)
+        return records[:limit]
+
+    def update_ai_draft(self, record: AIDraftRecord) -> AIDraftRecord:
+        self.get_ai_draft_for_org(draft_id=record.id, org_id=record.organization_id)
+        with self._ai_lock:
+            self._ai_drafts_by_id[record.id] = record
+        return record
+
+    def claim_ai_draft_for_sending(
+        self, *, draft_id: str, org_id: str
+    ) -> AIDraftRecord:
+        with self._ai_lock:
+            record = self.get_ai_draft_for_org(draft_id=draft_id, org_id=org_id)
+            if record.status != "approved":
+                raise ConflictError("Only an approved email draft can be sent.")
+            claimed = record.model_copy(update={"status": "sending"})
+            self._ai_drafts_by_id[record.id] = claimed
+            return claimed
+
+    def create_ai_retention_insight(
+        self, record: RetentionInsightRecord
+    ) -> RetentionInsightRecord:
+        self.get_student_public_for_org(
+            student_id=record.student_id, org_id=record.organization_id
+        )
+        with self._ai_lock:
+            self._ai_retention_insights_by_id[record.id] = record
+        return record
+
+    def get_ai_retention_insight_for_org(
+        self, *, insight_id: str, org_id: str
+    ) -> RetentionInsightRecord:
+        record = self._ai_retention_insights_by_id.get(insight_id)
+        if record is None:
+            raise NotFoundError("Retention insight not found.")
+        if record.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this retention insight.")
+        self.get_student_public_for_org(student_id=record.student_id, org_id=org_id)
+        return record
+
+    def update_ai_retention_insight(
+        self, record: RetentionInsightRecord
+    ) -> RetentionInsightRecord:
+        self.get_ai_retention_insight_for_org(
+            insight_id=record.id, org_id=record.organization_id
+        )
+        with self._ai_lock:
+            self._ai_retention_insights_by_id[record.id] = record
+        return record
+
+    def list_ai_retention_insights_for_org(
+        self, *, org_id: str, limit: int = 100
+    ) -> list[RetentionInsightRecord]:
+        records = [
+            record
+            for record in self._ai_retention_insights_by_id.values()
+            if record.organization_id == org_id
+        ]
+        records.sort(key=lambda record: record.generated_at, reverse=True)
+        return records[:limit]
+
+    def reserve_ai_usage_slot(
+        self, *, org_id: str, month: str, limit: int
+    ) -> bool:
+        key = (org_id, month)
+        with self._ai_lock:
+            used = self._ai_usage_windows.get(key, 0)
+            if used >= limit:
+                return False
+            self._ai_usage_windows[key] = used + 1
+            return True
+
+    def get_ai_usage_count(self, *, org_id: str, month: str) -> int:
+        return self._ai_usage_windows.get((org_id, month), 0)
+
+    def record_ai_usage(self, record: AIUsageRecord) -> AIUsageRecord:
+        with self._ai_lock:
+            self._ai_usage_by_id[record.id] = record
+        return record
 
     # --- Dashboard analytics and reports ---
 

@@ -163,6 +163,12 @@ describe('Phase 3 Frontend Screens', () => {
         }
       }
       if (path === '/leads/l1/activities') return []
+      if (path === '/ai/leads/l1/score') {
+        const notFound = new Error('No score')
+        notFound.status = 404
+        throw notFound
+      }
+      if (path === '/ai/drafts?lead_id=l1') return []
       if (path === '/leads/l1/convert' && options.method === 'POST') {
         return {
           id: 's1',

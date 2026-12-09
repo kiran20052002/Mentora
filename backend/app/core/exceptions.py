@@ -65,6 +65,15 @@ class RateLimitExceededError(AppError):
         )
 
 
+class ServiceUnavailableError(AppError):
+    """Raised when a configured external service cannot fulfill a request."""
+
+    def __init__(self, message: str = "The requested service is unavailable.") -> None:
+        super().__init__(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "service_unavailable", message
+        )
+
+
 def _error_response(
     status_code: int,
     code: str,

@@ -26,6 +26,9 @@ export function AppLayout() {
               Mentora
             </Link>
             <nav className="flex flex-wrap items-center gap-1">
+              <NavLink to="/ai" className={navLinkClass}>
+                AI Assistant
+              </NavLink>
               <NavLink to="/dashboard" className={navLinkClass}>
                 Dashboard
               </NavLink>

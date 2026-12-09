@@ -1,4 +1,6 @@
 from functools import lru_cache
+
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +23,21 @@ class Settings(BaseSettings):
 
     auth_rate_limit_requests: int = 10
     auth_rate_limit_window_seconds: int = 60
+
+    groq_api_key: SecretStr | None = None
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_model: str = "openai/gpt-oss-120b"
+    ai_request_timeout_seconds: float = Field(default=30, gt=0, le=120)
+    ai_monthly_request_limit_per_org: int = Field(default=100, gt=0)
+    ai_max_output_tokens: int = Field(default=1200, gt=0, le=8192)
+
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_sender_email: str | None = None
+    smtp_use_tls: bool = True
+    smtp_timeout_seconds: float = 15
 
     model_config = SettingsConfigDict(
         env_file=".env",

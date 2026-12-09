@@ -95,3 +95,66 @@ Date-range endpoints use inclusive `from_date` and `to_date` boundaries.
 MongoDB analytics reads include organization/date predicates and supporting
 compound indexes. Lead-source conversions and payment balances are grouped
 with aggregation pipelines; report tables only fetch matching report records.
+
+## Phase 8: AI Features
+
+The AI provider uses Groq's OpenAI-compatible API with the `openai/gpt-oss-120b`
+model. Configure the following backend-only keys in `backend/.env`:
+
+- `GROQ_API_KEY` is required. Never expose it to the frontend or commit it.
+- `GROQ_BASE_URL` defaults to `https://api.groq.com/openai/v1`.
+- `GROQ_MODEL` defaults to `openai/gpt-oss-120b`.
+- `AI_REQUEST_TIMEOUT_SECONDS` defaults to 30.
+- `AI_MONTHLY_REQUEST_LIMIT_PER_ORG` defaults to 100 model requests per
+  organization and month.
+- `AI_MAX_OUTPUT_TOKENS` defaults to 1200.
+
+The key is server-only. AI usage records retain feature/model, latency, token
+counts, success, and sanitized error codes; prompts, outputs, and credentials
+are not logged. MongoDB usage windows reserve requests atomically per
+organization and month.
+
+Approved email sending uses the new backend SMTP `EmailService` because this
+repository did not contain an existing email adapter. Delivery requires
+`SMTP_HOST` and `SMTP_SENDER_EMAIL`; optional settings are `SMTP_PORT`,
+`SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`, and `SMTP_TIMEOUT_SECONDS`.
+Email drafts cannot be sent until edited/reviewed and explicitly approved, and
+the send action is a separate confirmation. SMTP credentials remain backend
+only.
+
+Authenticated AI endpoints are organization-scoped:
+
+- `POST /ai/leads/{lead_id}/score` calculates and stores a transparent rule
+  score and its input factors. `GET /ai/leads/{lead_id}/score` reads the latest
+  score; `POST /ai/leads/{lead_id}/score/explanation` asks the LLM to explain
+  the heuristic. The `/override` and `/dismiss` endpoints record tutor action
+  and reason without erasing the original rule score.
+- `POST /ai/leads/{lead_id}/follow-up/drafts` creates a personalized email
+  draft using limited lead/trial interaction history. `GET /ai/drafts` lists
+  organization-scoped drafts with optional lead, student, and status filters;
+  `PATCH /ai/drafts/{id}` edits one; `GET /ai/drafts/{id}` reads its delivery
+  status; `/approve` records approval; `/send` sends only an approved draft.
+- `POST /ai/students/{student_id}/fees/answer` answers from that student's
+  scoped fee records. `POST /ai/students/{student_id}/fees/{fee_id}/reminder-draft`
+  creates an editable reminder. AI tools cannot write to fees or payments.
+- `POST /ai/retention/insights/generate` analyzes actual attendance and
+  assessment records; `GET /ai/retention/insights` reads saved insights and
+  `POST /ai/retention/insights/{id}/feedback` records tutor feedback. These
+  are explicitly labeled heuristic indicators, not validated predictions.
+- `POST /ai/copilot` runs a LangGraph agent with only validated, read-only CRM
+  tools for lead/student/trial searches, student fees, attendance, performance,
+  and organization fee summaries. Each tool enforces organization scope and
+  bounded result limits; arbitrary MongoDB queries and write tools are not
+  exposed. Results include supporting records and filters.
+- `GET /ai/usage` reports the organization's current-month usage and limit.
+
+Copilot does not support write operations. Payment records are never changed by
+AI. Draft approval and sending are separate authenticated human actions.
+
+The initial lead score starts at 25 and adds stage points (Inquiry 0, Qualified
+12, Trial 20, Enrolled 25, Lost -25), 10 for referral source, 5 for a preferred
+batch, 10 when contact details are available, and 3 per interaction in the
+last 30 days up to 15. An attended trial with an interested/follow-up/enrolled
+outcome adds 15; a not-interested trial subtracts 15. The final score is clamped
+to 0–100. Stored factors include all applied weights; the LLM only explains
+those factors and does not calculate the score.
