@@ -10,7 +10,35 @@ from app.core.exceptions import (
     NotFoundError,
 )
 from app.schemas.activity import ActivityCreateRequest, ActivityRecord
+from app.schemas.academic import (
+    PerformancePoint,
+    StudentPerformance,
+    TestCreateRequest,
+    TestPublic,
+    TestRecord,
+    TestResultCreateRequest,
+    TestResultPublic,
+    TestResultRecord,
+    TestResultUpdateRequest,
+    TestUpdateRequest,
+)
+from app.schemas.attendance import (
+    AttendanceEntryCreateRequest,
+    AttendanceEntryPublic,
+    AttendanceEntryRecord,
+    AttendanceEntryUpdateRequest,
+    AttendanceSessionCreateRequest,
+    AttendanceSessionPublic,
+    AttendanceSessionRecord,
+    AttendanceSummary,
+)
 from app.schemas.auth import UserRecord
+from app.schemas.batch import (
+    BatchCreateRequest,
+    BatchPublic,
+    BatchRecord,
+    BatchUpdateRequest,
+)
 from app.schemas.contact import (
     ContactCreateRequest,
     ContactPublic,
@@ -63,6 +91,14 @@ class InMemoryStore:
         self._trials_by_id: dict[str, TrialRecord] = {}
         self._students_by_id: dict[str, StudentRecord] = {}
         self._student_ids_by_lead_id: dict[str, str] = {}
+        self._batches_by_id: dict[str, BatchRecord] = {}
+        self._batch_student_ids: dict[str, set[str]] = {}
+        self._attendance_sessions_by_id: dict[str, AttendanceSessionRecord] = {}
+        self._attendance_entries_by_id: dict[str, AttendanceEntryRecord] = {}
+        self._attendance_entry_ids_by_session_student: dict[tuple[str, str], str] = {}
+        self._tests_by_id: dict[str, TestRecord] = {}
+        self._test_results_by_id: dict[str, TestResultRecord] = {}
+        self._test_result_ids_by_test_student: dict[tuple[str, str], str] = {}
 
     def reset(self) -> None:
         """Clear all stored records (used for test isolation)."""
@@ -76,6 +112,14 @@ class InMemoryStore:
         self._trials_by_id.clear()
         self._students_by_id.clear()
         self._student_ids_by_lead_id.clear()
+        self._batches_by_id.clear()
+        self._batch_student_ids.clear()
+        self._attendance_sessions_by_id.clear()
+        self._attendance_entries_by_id.clear()
+        self._attendance_entry_ids_by_session_student.clear()
+        self._tests_by_id.clear()
+        self._test_results_by_id.clear()
+        self._test_result_ids_by_test_student.clear()
 
     # --- Users & Organizations ---
 
@@ -892,5 +936,506 @@ class InMemoryStore:
             raise AuthorizationError("You do not have access to this student.")
         return self._to_student_public(student)
 
+    # --- Batches ---
 
-store = InMemoryStore()
+    def _to_batch_public(self, batch: BatchRecord) -> BatchPublic:
+        student_ids = sorted(self._batch_student_ids.get(batch.id, set()))
+        return BatchPublic(
+            **batch.model_dump(),
+            enrolled_student_count=len(student_ids),
+            student_ids=student_ids,
+        )
+
+    def _student_batch_label(self, student_id: str) -> str | None:
+        names = sorted(
+            self._batches_by_id[batch_id].name
+            for batch_id, student_ids in self._batch_student_ids.items()
+            if student_id in student_ids and batch_id in self._batches_by_id
+        )
+        return names[0] if names else None
+
+    def get_batch_for_org(self, *, batch_id: str, org_id: str) -> BatchRecord:
+        batch = self._batches_by_id.get(batch_id)
+        if batch is None:
+            raise NotFoundError("Batch not found.")
+        if batch.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this batch.")
+        return batch
+
+    def get_batch_public_for_org(self, *, batch_id: str, org_id: str) -> BatchPublic:
+        return self._to_batch_public(self.get_batch_for_org(batch_id=batch_id, org_id=org_id))
+
+    def list_batches(self, *, org_id: str, search: str | None = None) -> list[BatchPublic]:
+        records = [b for b in self._batches_by_id.values() if b.organization_id == org_id]
+        if search and search.strip():
+            query = search.strip().lower()
+            records = [
+                b for b in records
+                if query in b.name.lower()
+                or query in b.subject.lower()
+                or query in b.grade.lower()
+                or query in b.assigned_tutor.lower()
+            ]
+        records.sort(key=lambda b: (b.name.lower(), b.created_at))
+        return [self._to_batch_public(batch) for batch in records]
+
+    def create_batch(self, *, org_id: str, payload: BatchCreateRequest) -> BatchPublic:
+        now = datetime.now(timezone.utc)
+        batch = BatchRecord(
+            id=str(uuid.uuid4()),
+            organization_id=org_id,
+            **payload.model_dump(),
+            created_at=now,
+            updated_at=now,
+        )
+        self._batches_by_id[batch.id] = batch
+        self._batch_student_ids[batch.id] = set()
+        return self._to_batch_public(batch)
+
+    def update_batch(
+        self, *, batch_id: str, org_id: str, payload: BatchUpdateRequest
+    ) -> BatchPublic:
+        batch = self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+        updates = payload.model_dump(exclude_unset=True)
+        if updates.get("capacity", batch.capacity) < len(self._batch_student_ids.get(batch_id, set())):
+            raise BadRequestError("Batch capacity cannot be less than its enrolled student count.")
+        updated = batch.model_copy(update={**updates, "updated_at": datetime.now(timezone.utc)})
+        self._batches_by_id[batch_id] = updated
+        return self._to_batch_public(updated)
+
+    def delete_batch(self, *, batch_id: str, org_id: str) -> None:
+        self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+        if any(s.batch_id == batch_id for s in self._attendance_sessions_by_id.values()):
+            raise ConflictError("Batch has attendance history and cannot be deleted.")
+        if any(t.batch_id == batch_id for t in self._tests_by_id.values()):
+            raise ConflictError("Batch has assigned tests and cannot be deleted.")
+        student_ids = self._batch_student_ids.pop(batch_id, set())
+        del self._batches_by_id[batch_id]
+        for student_id in student_ids:
+            student = self._students_by_id.get(student_id)
+            if student is not None:
+                self._students_by_id[student_id] = student.model_copy(
+                    update={
+                        "batch": self._student_batch_label(student_id),
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                )
+
+    def assign_student_to_batch(
+        self, *, batch_id: str, student_id: str, org_id: str
+    ) -> BatchPublic:
+        batch = self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+        student = self._students_by_id.get(student_id)
+        if student is None:
+            raise NotFoundError("Student not found.")
+        if student.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this student.")
+        members = self._batch_student_ids.setdefault(batch_id, set())
+        if student_id in members:
+            raise ConflictError("Student is already assigned to this batch.")
+        if len(members) >= batch.capacity:
+            raise ConflictError("Batch capacity has been reached.")
+        members.add(student_id)
+        self._students_by_id[student_id] = student.model_copy(
+            update={
+                "batch": self._student_batch_label(student_id),
+                "updated_at": datetime.now(timezone.utc),
+            }
+        )
+        return self._to_batch_public(batch)
+
+    def remove_student_from_batch(
+        self, *, batch_id: str, student_id: str, org_id: str
+    ) -> BatchPublic:
+        batch = self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+        members = self._batch_student_ids.setdefault(batch_id, set())
+        if student_id not in members:
+            raise NotFoundError("Student is not assigned to this batch.")
+        members.remove(student_id)
+        student = self._students_by_id.get(student_id)
+        if student is not None:
+            self._students_by_id[student_id] = student.model_copy(
+                update={
+                    "batch": self._student_batch_label(student_id),
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            )
+        return self._to_batch_public(batch)
+
+    def list_batch_students(self, *, batch_id: str, org_id: str) -> list[StudentPublic]:
+        self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+        students = [
+            self._students_by_id[student_id]
+            for student_id in self._batch_student_ids.get(batch_id, set())
+            if student_id in self._students_by_id
+        ]
+        students.sort(key=lambda item: item.student_name.lower())
+        return [self._to_student_public(student) for student in students]
+
+    # --- Attendance ---
+
+    def _get_attendance_session(self, *, session_id: str, org_id: str) -> AttendanceSessionRecord:
+        session = self._attendance_sessions_by_id.get(session_id)
+        if session is None:
+            raise NotFoundError("Attendance session not found.")
+        if session.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this attendance session.")
+        return session
+
+    def _to_attendance_entry_public(self, entry: AttendanceEntryRecord) -> AttendanceEntryPublic:
+        session = self._attendance_sessions_by_id[entry.session_id]
+        student = self._students_by_id[entry.student_id]
+        batch = self._batches_by_id[entry.batch_id]
+        return AttendanceEntryPublic(
+            **entry.model_dump(),
+            student_name=student.student_name,
+            session_date=session.session_date,
+            batch_name=batch.name,
+        )
+
+    def _to_attendance_session_public(self, session: AttendanceSessionRecord) -> AttendanceSessionPublic:
+        entries = [
+            entry for entry in self._attendance_entries_by_id.values()
+            if entry.session_id == session.id
+        ]
+        attended = sum(entry.status in {"Present", "Late"} for entry in entries)
+        batch = self._batches_by_id[session.batch_id]
+        return AttendanceSessionPublic(
+            **session.model_dump(),
+            batch_name=batch.name,
+            record_count=len(entries),
+            attendance_percentage=round(attended * 100 / len(entries), 2) if entries else 0,
+        )
+
+    def create_attendance_session(
+        self, *, org_id: str, user: UserRecord, payload: AttendanceSessionCreateRequest
+    ) -> AttendanceSessionPublic:
+        self.get_batch_for_org(batch_id=payload.batch_id, org_id=org_id)
+        session = AttendanceSessionRecord(
+            id=str(uuid.uuid4()),
+            organization_id=org_id,
+            batch_id=payload.batch_id,
+            session_date=payload.session_date,
+            topic=payload.topic,
+            created_by=user.id,
+            created_at=datetime.now(timezone.utc),
+        )
+        self._attendance_sessions_by_id[session.id] = session
+        return self._to_attendance_session_public(session)
+
+    def get_attendance_session(
+        self, *, session_id: str, org_id: str
+    ) -> AttendanceSessionPublic:
+        return self._to_attendance_session_public(
+            self._get_attendance_session(session_id=session_id, org_id=org_id)
+        )
+
+    def list_attendance_sessions(
+        self, *, org_id: str, batch_id: str | None = None,
+        from_date: date | None = None, to_date: date | None = None,
+    ) -> list[AttendanceSessionPublic]:
+        records = [s for s in self._attendance_sessions_by_id.values() if s.organization_id == org_id]
+        if batch_id:
+            self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+            records = [s for s in records if s.batch_id == batch_id]
+        if from_date:
+            records = [s for s in records if s.session_date >= from_date]
+        if to_date:
+            records = [s for s in records if s.session_date <= to_date]
+        records.sort(key=lambda s: (s.session_date, s.created_at), reverse=True)
+        return [self._to_attendance_session_public(s) for s in records]
+
+    def create_attendance_entry(
+        self, *, session_id: str, org_id: str, user: UserRecord,
+        payload: AttendanceEntryCreateRequest,
+    ) -> AttendanceEntryPublic:
+        session = self._get_attendance_session(session_id=session_id, org_id=org_id)
+        student = self._students_by_id.get(payload.student_id)
+        if student is None:
+            raise NotFoundError("Student not found.")
+        if student.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this student.")
+        if payload.student_id not in self._batch_student_ids.get(session.batch_id, set()):
+            raise BadRequestError("Student is not assigned to this batch.")
+        key = (session_id, payload.student_id)
+        if key in self._attendance_entry_ids_by_session_student:
+            raise ConflictError("Attendance has already been recorded for this student in this session.")
+        entry = AttendanceEntryRecord(
+            id=str(uuid.uuid4()), organization_id=org_id, session_id=session_id,
+            batch_id=session.batch_id, student_id=payload.student_id,
+            status=payload.status, marked_by=user.id, marked_at=datetime.now(timezone.utc),
+        )
+        self._attendance_entries_by_id[entry.id] = entry
+        self._attendance_entry_ids_by_session_student[key] = entry.id
+        return self._to_attendance_entry_public(entry)
+
+    def update_attendance_entry(
+        self, *, session_id: str, student_id: str, org_id: str, user: UserRecord,
+        payload: AttendanceEntryUpdateRequest,
+    ) -> AttendanceEntryPublic:
+        self._get_attendance_session(session_id=session_id, org_id=org_id)
+        entry_id = self._attendance_entry_ids_by_session_student.get((session_id, student_id))
+        if entry_id is None:
+            raise NotFoundError("Attendance entry not found.")
+        entry = self._attendance_entries_by_id[entry_id]
+        updated = entry.model_copy(
+            update={"status": payload.status, "marked_by": user.id, "marked_at": datetime.now(timezone.utc)}
+        )
+        self._attendance_entries_by_id[entry_id] = updated
+        return self._to_attendance_entry_public(updated)
+
+    def list_attendance_entries(
+        self, *, org_id: str, batch_id: str | None = None, student_id: str | None = None,
+        from_date: date | None = None, to_date: date | None = None, status_filter: str | None = None,
+    ) -> list[AttendanceEntryPublic]:
+        records = [e for e in self._attendance_entries_by_id.values() if e.organization_id == org_id]
+        if batch_id:
+            self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+            records = [e for e in records if e.batch_id == batch_id]
+        if student_id:
+            self.get_student_public_for_org(student_id=student_id, org_id=org_id)
+            records = [e for e in records if e.student_id == student_id]
+        if from_date:
+            records = [e for e in records if self._attendance_sessions_by_id[e.session_id].session_date >= from_date]
+        if to_date:
+            records = [e for e in records if self._attendance_sessions_by_id[e.session_id].session_date <= to_date]
+        if status_filter:
+            records = [e for e in records if e.status == status_filter]
+        records.sort(key=lambda e: (self._attendance_sessions_by_id[e.session_id].session_date, e.marked_at), reverse=True)
+        return [self._to_attendance_entry_public(entry) for entry in records]
+
+    def list_attendance_session_entries(
+        self, *, session_id: str, org_id: str
+    ) -> list[AttendanceEntryPublic]:
+        self._get_attendance_session(session_id=session_id, org_id=org_id)
+        records = [
+            entry for entry in self._attendance_entries_by_id.values()
+            if entry.organization_id == org_id and entry.session_id == session_id
+        ]
+        records.sort(key=lambda entry: self._students_by_id[entry.student_id].student_name.lower())
+        return [self._to_attendance_entry_public(entry) for entry in records]
+
+    def attendance_summary(
+        self, *, org_id: str, batch_id: str | None = None, student_id: str | None = None,
+        from_date: date | None = None, to_date: date | None = None,
+    ) -> AttendanceSummary:
+        entries = self.list_attendance_entries(
+            org_id=org_id, batch_id=batch_id, student_id=student_id,
+            from_date=from_date, to_date=to_date,
+        )
+        sessions = [
+            session for session in self._attendance_sessions_by_id.values()
+            if session.organization_id == org_id
+            and (batch_id is None or session.batch_id == batch_id)
+            and (from_date is None or session.session_date >= from_date)
+            and (to_date is None or session.session_date <= to_date)
+            and (student_id is None or (session.id, student_id) in self._attendance_entry_ids_by_session_student)
+        ]
+        present = sum(entry.status == "Present" for entry in entries)
+        absent = sum(entry.status == "Absent" for entry in entries)
+        late = sum(entry.status == "Late" for entry in entries)
+        attended = present + late
+        return AttendanceSummary(
+            total_sessions=len(sessions),
+            marked_entries=len(entries),
+            present_count=present,
+            absent_count=absent,
+            late_count=late,
+            attendance_percentage=round(attended * 100 / len(entries), 2) if entries else 0,
+        )
+
+    # --- Tests and academic performance ---
+
+    def _get_test_for_org(self, *, test_id: str, org_id: str) -> TestRecord:
+        test = self._tests_by_id.get(test_id)
+        if test is None:
+            raise NotFoundError("Test not found.")
+        if test.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this test.")
+        return test
+
+    def _to_test_public(self, test: TestRecord) -> TestPublic:
+        return TestPublic(
+            **test.model_dump(),
+            batch_name=self._batches_by_id[test.batch_id].name,
+            result_count=sum(result.test_id == test.id for result in self._test_results_by_id.values()),
+        )
+
+    def create_test(self, *, org_id: str, user: UserRecord, payload: TestCreateRequest) -> TestPublic:
+        self.get_batch_for_org(batch_id=payload.batch_id, org_id=org_id)
+        now = datetime.now(timezone.utc)
+        test = TestRecord(
+            id=str(uuid.uuid4()), organization_id=org_id, assigned_by=user.id,
+            **payload.model_dump(), created_at=now, updated_at=now,
+        )
+        self._tests_by_id[test.id] = test
+        return self._to_test_public(test)
+
+    def list_tests(
+        self, *, org_id: str, batch_id: str | None = None, student_id: str | None = None
+    ) -> list[TestPublic]:
+        tests = [t for t in self._tests_by_id.values() if t.organization_id == org_id]
+        if batch_id:
+            self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+            tests = [t for t in tests if t.batch_id == batch_id]
+        if student_id:
+            self.get_student_public_for_org(student_id=student_id, org_id=org_id)
+            tests = [
+                t for t in tests
+                if (t.id, student_id) in self._test_result_ids_by_test_student
+                or student_id in self._batch_student_ids.get(t.batch_id, set())
+            ]
+        tests.sort(key=lambda t: (t.test_date, t.created_at), reverse=True)
+        return [self._to_test_public(test) for test in tests]
+
+    def get_test_public_for_org(self, *, test_id: str, org_id: str) -> TestPublic:
+        return self._to_test_public(self._get_test_for_org(test_id=test_id, org_id=org_id))
+
+    def update_test(
+        self, *, test_id: str, org_id: str, payload: TestUpdateRequest
+    ) -> TestPublic:
+        test = self._get_test_for_org(test_id=test_id, org_id=org_id)
+        updates = payload.model_dump(exclude_unset=True)
+        if "batch_id" in updates:
+            self.get_batch_for_org(batch_id=updates["batch_id"], org_id=org_id)
+            if any(result.test_id == test_id for result in self._test_results_by_id.values()):
+                raise ConflictError("A test with recorded results cannot be reassigned to another batch.")
+        max_marks = updates.get("max_marks", test.max_marks)
+        if any(result.test_id == test_id and result.marks > max_marks for result in self._test_results_by_id.values()):
+            raise BadRequestError("Maximum marks cannot be lower than an already recorded score.")
+        updated = test.model_copy(update={**updates, "updated_at": datetime.now(timezone.utc)})
+        self._tests_by_id[test_id] = updated
+        if max_marks != test.max_marks:
+            now = datetime.now(timezone.utc)
+            for result_id, result in list(self._test_results_by_id.items()):
+                if result.test_id == test_id:
+                    self._test_results_by_id[result_id] = result.model_copy(
+                        update={
+                            "percentage": round(result.marks * 100 / max_marks, 2),
+                            "updated_at": now,
+                        }
+                    )
+        return self._to_test_public(updated)
+
+    def delete_test(self, *, test_id: str, org_id: str) -> None:
+        self._get_test_for_org(test_id=test_id, org_id=org_id)
+        for result_id, result in list(self._test_results_by_id.items()):
+            if result.test_id == test_id:
+                del self._test_results_by_id[result_id]
+                self._test_result_ids_by_test_student.pop((test_id, result.student_id), None)
+        del self._tests_by_id[test_id]
+
+    def _to_test_result_public(self, result: TestResultRecord) -> TestResultPublic:
+        student = self._students_by_id[result.student_id]
+        test = self._tests_by_id[result.test_id]
+        return TestResultPublic(
+            **result.model_dump(), student_name=student.student_name,
+            test_title=test.title, test_date=test.test_date, max_marks=test.max_marks,
+        )
+
+    def create_test_result(
+        self, *, test_id: str, org_id: str, user: UserRecord, payload: TestResultCreateRequest
+    ) -> TestResultPublic:
+        test = self._get_test_for_org(test_id=test_id, org_id=org_id)
+        student = self._students_by_id.get(payload.student_id)
+        if student is None:
+            raise NotFoundError("Student not found.")
+        if student.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this student.")
+        if payload.student_id not in self._batch_student_ids.get(test.batch_id, set()):
+            raise BadRequestError("Student is not assigned to this test's batch.")
+        if payload.marks > test.max_marks:
+            raise BadRequestError("Marks cannot exceed the test maximum.")
+        key = (test_id, payload.student_id)
+        if key in self._test_result_ids_by_test_student:
+            raise ConflictError("A result has already been recorded for this student.")
+        now = datetime.now(timezone.utc)
+        result = TestResultRecord(
+            id=str(uuid.uuid4()), organization_id=org_id, test_id=test_id,
+            batch_id=test.batch_id, student_id=payload.student_id, marks=payload.marks,
+            percentage=round(payload.marks * 100 / test.max_marks, 2),
+            recorded_by=user.id, recorded_at=now, updated_at=now,
+        )
+        self._test_results_by_id[result.id] = result
+        self._test_result_ids_by_test_student[key] = result.id
+        return self._to_test_result_public(result)
+
+    def update_test_result(
+        self, *, test_id: str, student_id: str, org_id: str, user: UserRecord,
+        payload: TestResultUpdateRequest,
+    ) -> TestResultPublic:
+        test = self._get_test_for_org(test_id=test_id, org_id=org_id)
+        result_id = self._test_result_ids_by_test_student.get((test_id, student_id))
+        if result_id is None:
+            raise NotFoundError("Test result not found.")
+        if payload.marks > test.max_marks:
+            raise BadRequestError("Marks cannot exceed the test maximum.")
+        result = self._test_results_by_id[result_id]
+        updated = result.model_copy(update={
+            "marks": payload.marks,
+            "percentage": round(payload.marks * 100 / test.max_marks, 2),
+            "recorded_by": user.id,
+            "updated_at": datetime.now(timezone.utc),
+        })
+        self._test_results_by_id[result_id] = updated
+        return self._to_test_result_public(updated)
+
+    def list_test_results(
+        self, *, test_id: str, org_id: str
+    ) -> list[TestResultPublic]:
+        self._get_test_for_org(test_id=test_id, org_id=org_id)
+        results = [r for r in self._test_results_by_id.values() if r.test_id == test_id]
+        results.sort(key=lambda r: self._students_by_id[r.student_id].student_name.lower())
+        return [self._to_test_result_public(result) for result in results]
+
+    def get_student_performance(self, *, student_id: str, org_id: str) -> StudentPerformance:
+        student = self._students_by_id.get(student_id)
+        if student is None:
+            raise NotFoundError("Student not found.")
+        if student.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this student.")
+        results = [r for r in self._test_results_by_id.values() if r.student_id == student_id]
+        results.sort(key=lambda r: (self._tests_by_id[r.test_id].test_date, r.recorded_at))
+        points = [
+            PerformancePoint(
+                test_id=result.test_id,
+                test_title=self._tests_by_id[result.test_id].title,
+                test_date=self._tests_by_id[result.test_id].test_date,
+                marks=result.marks,
+                max_marks=self._tests_by_id[result.test_id].max_marks,
+                percentage=result.percentage,
+            )
+            for result in results
+        ]
+        return StudentPerformance(
+            student_id=student_id,
+            student_name=student.student_name,
+            average_percentage=round(
+                sum(
+                    result.marks * 100 / self._tests_by_id[result.test_id].max_marks
+                    for result in results
+                )
+                / len(results),
+                2,
+            ) if results else 0,
+            trend=points,
+        )
+
+
+def _create_store() -> InMemoryStore:
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    if settings.testing:
+        return InMemoryStore()
+    if not settings.mongodb_url:
+        raise RuntimeError("MONGODB_URL must be configured outside tests.")
+    from app.repositories.mongo_store import MongoStore
+
+    return MongoStore(
+        mongodb_url=settings.mongodb_url,
+        database_name=settings.mongodb_database,
+    )
+
+
+store = _create_store()

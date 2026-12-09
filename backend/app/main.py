@@ -2,6 +2,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.auth import router as auth_router
+from app.api.routes.academics import router as academics_router
+from app.api.routes.attendance import router as attendance_router
+from app.api.routes.batches import router as batches_router
 from app.api.routes.contacts import router as contacts_router
 from app.api.routes.health import router as health_router
 from app.api.routes.leads import router as leads_router
@@ -38,6 +41,9 @@ def create_app() -> FastAPI:
     app.include_router(leads_router)
     app.include_router(trials_router)
     app.include_router(students_router)
+    app.include_router(batches_router)
+    app.include_router(attendance_router)
+    app.include_router(academics_router)
 
     return app
 

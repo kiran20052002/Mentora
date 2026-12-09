@@ -15,12 +15,14 @@ dependencies = [
     "bcrypt>=4.2.0",
     "pyjwt>=2.10.0",
     "email-validator>=2.2.0",
+    "pymongo>=4.10.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
     "httpx>=0.28.0",
+    "mongomock>=4.3.0",
 ]
 
 [tool.setuptools.packages.find]

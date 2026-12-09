@@ -1,5 +1,8 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AppLayout } from './components/AppLayout'
+import { AcademicsPage } from './pages/AcademicsPage'
+import { AttendancePage } from './pages/AttendancePage'
+import { BatchesPage } from './pages/BatchesPage'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { AuthProvider } from './context/AuthContext'
 import { ContactDetailPage } from './pages/ContactDetailPage'
@@ -32,6 +35,9 @@ function App() {
               <Route path="/pipeline" element={<PipelinePage />} />
               <Route path="/trials" element={<TrialsPage />} />
               <Route path="/students" element={<StudentsPage />} />
+              <Route path="/batches" element={<BatchesPage />} />
+              <Route path="/attendance" element={<AttendancePage />} />
+              <Route path="/academics" element={<AcademicsPage />} />
               <Route
                 path="/settings/organization"
                 element={<OrganizationSettingsPage />}

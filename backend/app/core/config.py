@@ -11,6 +11,9 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8000
     cors_origins: list[str] = ["http://localhost:5173"]
+    mongodb_url: str | None = None
+    mongodb_database: str = "mentora"
+    testing: bool = False
 
     jwt_secret_key: str = "dev-insecure-secret-change-in-production"
     jwt_algorithm: str = "HS256"

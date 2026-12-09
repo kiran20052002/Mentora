@@ -1,5 +1,9 @@
+import os
+
 import pytest
 from fastapi.testclient import TestClient
+
+os.environ["TESTING"] = "true"
 
 from app.core.rate_limit import auth_rate_limiter
 from app.main import app
