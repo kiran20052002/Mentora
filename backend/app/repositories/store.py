@@ -2,6 +2,7 @@ from datetime import date, datetime, timezone
 import math
 import re
 import threading
+from typing import Any
 import uuid
 
 from app.core.exceptions import (
@@ -11,6 +12,14 @@ from app.core.exceptions import (
     NotFoundError,
 )
 from app.schemas.activity import ActivityCreateRequest, ActivityRecord
+from app.schemas.activity import ActivityPublic
+from app.schemas.analytics import (
+    AnalyticsReport,
+    AnalyticsReportType,
+    AttendanceOverview,
+    DashboardAnalytics,
+    UpcomingTrial,
+)
 from app.schemas.academic import (
     PerformancePoint,
     StudentPerformance,
@@ -60,6 +69,7 @@ from app.schemas.fee import (
 )
 from app.schemas.lead import (
     ALLOWED_STAGE_TRANSITIONS,
+    LeadSource,
     LeadCreateRequest,
     LeadPublic,
     LeadRecord,
@@ -1745,6 +1755,650 @@ class InMemoryStore:
         return FeeSummary(
             collected_revenue=round(collected, 2),
             outstanding_fees=round(outstanding, 2),
+        )
+
+    # --- Dashboard analytics and reports ---
+
+    def _analytics_records(
+        self,
+        records: Any,
+        *,
+        org_id: str,
+        date_field: str | None = None,
+        from_date: date | None = None,
+        to_date: date | None = None,
+    ) -> list[Any]:
+        result = []
+        for record in records.values():
+            if record.organization_id != org_id:
+                continue
+            value = getattr(record, date_field) if date_field else None
+            if value is not None:
+                record_date = value.date() if isinstance(value, datetime) else value
+                if from_date and record_date < from_date:
+                    continue
+                if to_date and record_date > to_date:
+                    continue
+            result.append(record)
+        return result
+
+    def _attendance_entries_for_sessions(
+        self, *, org_id: str, session_ids: set[str]
+    ) -> list[AttendanceEntryRecord]:
+        if not session_ids:
+            return []
+        return [
+            entry
+            for entry in self._analytics_records(
+                self._attendance_entries_by_id, org_id=org_id
+            )
+            if entry.session_id in session_ids
+        ]
+
+    def _payments_for_fees(
+        self,
+        *,
+        org_id: str,
+        fee_ids: set[str],
+        from_date: date | None = None,
+        to_date: date | None = None,
+    ) -> list[PaymentRecord]:
+        if not fee_ids:
+            return []
+        return [
+            payment
+            for payment in self._analytics_records(
+                self._payments_by_id,
+                org_id=org_id,
+                date_field="payment_date" if from_date or to_date else None,
+                from_date=from_date,
+                to_date=to_date,
+            )
+            if payment.fee_id in fee_ids
+        ]
+
+    def _test_results_for_tests(
+        self, *, org_id: str, test_ids: set[str]
+    ) -> list[TestResultRecord]:
+        if not test_ids:
+            return []
+        return [
+            result
+            for result in self._analytics_records(
+                self._test_results_by_id, org_id=org_id
+            )
+            if result.test_id in test_ids
+        ]
+
+    @staticmethod
+    def _net_payment_amount(payments: list[PaymentRecord]) -> float:
+        return round(
+            sum(
+                payment.amount if payment.record_type == "payment" else -payment.amount
+                for payment in payments
+            ),
+            2,
+        )
+
+    def _aggregate_fee_payment_totals(
+        self, *, org_id: str, from_date: date | None = None, to_date: date | None = None
+    ) -> dict[str, float]:
+        payments = self._analytics_records(
+            self._payments_by_id,
+            org_id=org_id,
+            date_field="payment_date" if from_date or to_date else None,
+            from_date=from_date,
+            to_date=to_date,
+        )
+        totals: dict[str, float] = {}
+        for payment in payments:
+            amount = payment.amount if payment.record_type == "payment" else -payment.amount
+            totals[payment.fee_id] = round(totals.get(payment.fee_id, 0) + amount, 2)
+        return totals
+
+    def _reversed_payment_ids(self, *, org_id: str, fee_ids: set[str]) -> set[str]:
+        return {
+            payment.reverses_payment_id
+            for payment in self._analytics_records(self._payments_by_id, org_id=org_id)
+            if payment.fee_id in fee_ids
+            and payment.record_type == "reversal"
+            and payment.reverses_payment_id
+        }
+
+    def get_dashboard_analytics(
+        self,
+        *,
+        org_id: str,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        as_of: date | None = None,
+    ) -> DashboardAnalytics:
+        as_of = as_of or date.today()
+        leads = self._analytics_records(
+            self._leads_by_id,
+            org_id=org_id,
+            date_field="created_at",
+            from_date=from_date,
+            to_date=to_date,
+        )
+        students = self._analytics_records(self._students_by_id, org_id=org_id)
+        active_students = sum(student.lifecycle_status == "Active" for student in students)
+        enrolled = sum(lead.stage == "Enrolled" for lead in leads)
+        conversion = round(enrolled * 100 / len(leads), 2) if leads else 0
+
+        trial_start = max(as_of, from_date) if from_date else as_of
+        trials = [
+            trial
+            for trial in self._analytics_records(
+                self._trials_by_id,
+                org_id=org_id,
+                date_field="scheduled_date",
+                from_date=trial_start,
+                to_date=to_date,
+            )
+            if trial.status == "Scheduled"
+        ]
+        trials.sort(key=lambda trial: (trial.scheduled_date, trial.scheduled_time))
+        upcoming_trials = []
+        upcoming_lead_ids = {trial.lead_id for trial in trials[:10]}
+        upcoming_leads = {
+            lead.id: lead
+            for lead in self._analytics_records(self._leads_by_id, org_id=org_id)
+            if lead.id in upcoming_lead_ids
+        }
+        for trial in trials[:10]:
+            lead = upcoming_leads.get(trial.lead_id)
+            upcoming_trials.append(
+                UpcomingTrial(
+                    id=trial.id,
+                    student_name=lead.student_name if lead else "Unknown student",
+                    scheduled_date=trial.scheduled_date,
+                    scheduled_time=trial.scheduled_time,
+                    subject=trial.subject,
+                    batch=trial.batch,
+                    assigned_tutor=trial.assigned_tutor,
+                )
+            )
+
+        fees = self._analytics_records(self._fees_by_id, org_id=org_id)
+        payments_by_fee = self._aggregate_fee_payment_totals(org_id=org_id)
+        outstanding = sum(
+            max(0, round(fee.amount - payments_by_fee.get(fee.id, 0), 2))
+            for fee in fees
+        )
+        period_payment_totals = (
+            payments_by_fee
+            if from_date is None and to_date is None
+            else self._aggregate_fee_payment_totals(
+                org_id=org_id,
+                from_date=from_date,
+                to_date=to_date,
+            )
+        )
+        collected = round(
+            sum(period_payment_totals.values()),
+            2,
+        )
+
+        sessions = self._analytics_records(
+            self._attendance_sessions_by_id,
+            org_id=org_id,
+            date_field="session_date",
+            from_date=from_date,
+            to_date=to_date,
+        )
+        session_ids = {session.id for session in sessions}
+        entries = self._attendance_entries_for_sessions(
+            org_id=org_id, session_ids=session_ids
+        )
+        present = sum(entry.status == "Present" for entry in entries)
+        late = sum(entry.status == "Late" for entry in entries)
+        absent = sum(entry.status == "Absent" for entry in entries)
+        attendance = AttendanceOverview(
+            sessions=len(sessions),
+            marked_entries=len(entries),
+            present_count=present,
+            late_count=late,
+            absent_count=absent,
+            attendance_percentage=round((present + late) * 100 / len(entries), 2)
+            if entries
+            else 0,
+        )
+
+        activities = self._analytics_records(
+            self._activities_by_id,
+            org_id=org_id,
+            date_field="created_at",
+            from_date=from_date,
+            to_date=to_date,
+        )
+        activities.sort(key=lambda activity: activity.created_at, reverse=True)
+        return DashboardAnalytics(
+            from_date=from_date,
+            to_date=to_date,
+            active_students=active_students,
+            new_inquiries=len(leads),
+            enrolled_leads=enrolled,
+            admission_conversion_rate=conversion,
+            admission_conversion_numerator=enrolled,
+            admission_conversion_denominator=len(leads),
+            upcoming_trials=upcoming_trials,
+            upcoming_trial_count=len(trials),
+            outstanding_fees=round(outstanding, 2),
+            collected_revenue=collected,
+            attendance=attendance,
+            recent_activities=[
+                ActivityPublic.model_validate(activity.model_dump())
+                for activity in activities[:10]
+            ],
+        )
+
+    def _lead_source_aggregates(
+        self,
+        *,
+        org_id: str,
+        from_date: date | None,
+        to_date: date | None,
+        subject: str | None,
+        preferred_batch: str | None,
+        batch_lead_ids: set[str] | None,
+        lead_source: LeadSource | None,
+    ) -> dict[str, tuple[int, int]]:
+        leads = self._analytics_records(
+            self._leads_by_id,
+            org_id=org_id,
+            date_field="created_at",
+            from_date=from_date,
+            to_date=to_date,
+        )
+        totals: dict[str, tuple[int, int]] = {}
+        for lead in leads:
+            if subject and lead.subject.casefold() != subject.casefold():
+                continue
+            if (
+                preferred_batch
+                and lead.preferred_batch != preferred_batch
+                and lead.id not in (batch_lead_ids or set())
+            ):
+                continue
+            if lead_source and lead.source != lead_source:
+                continue
+            count, enrolled = totals.get(lead.source, (0, 0))
+            totals[lead.source] = (count + 1, enrolled + int(lead.stage == "Enrolled"))
+        return totals
+
+    def get_analytics_report(
+        self,
+        *,
+        org_id: str,
+        report_type: AnalyticsReportType,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        batch_id: str | None = None,
+        subject: str | None = None,
+        lead_source: LeadSource | None = None,
+    ) -> AnalyticsReport:
+        if from_date and to_date and from_date > to_date:
+            raise BadRequestError("from_date cannot be after to_date.")
+        batch = (
+            self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+            if batch_id
+            else None
+        )
+        filters = {
+            "batch_id": batch_id,
+            "subject": subject,
+            "lead_source": lead_source,
+        }
+        batch_lead_ids = None
+        if batch:
+            assigned_student_ids = set(self._batch_student_ids.get(batch.id, set()))
+            batch_lead_ids = {
+                student.lead_id
+                for student in self._analytics_records(
+                    self._students_by_id, org_id=org_id
+                )
+                if student.id in assigned_student_ids or student.batch == batch.name
+            }
+        students_by_id: dict[str, StudentRecord] = {}
+        leads_by_id: dict[str, LeadRecord] = {}
+        assigned_student_ids = (
+            set(self._batch_student_ids.get(batch.id, set())) if batch else set()
+        )
+
+        def student_matches(student_id: str) -> bool:
+            student = students_by_id.get(student_id)
+            if student is None:
+                return False
+            if subject and student.subject.casefold() != subject.casefold():
+                return False
+            if batch and (
+                student.id not in assigned_student_ids
+                and student.batch != batch.name
+            ):
+                return False
+            if lead_source:
+                lead = leads_by_id.get(student.lead_id)
+                if lead is None or lead.source != lead_source:
+                    return False
+            return True
+
+        if report_type == "lead_sources":
+            totals = self._lead_source_aggregates(
+                org_id=org_id,
+                from_date=from_date,
+                to_date=to_date,
+                subject=subject,
+                preferred_batch=batch.name if batch else None,
+                batch_lead_ids=batch_lead_ids,
+                lead_source=lead_source,
+            )
+            source_names = ("website", "referral", "walk_in", "social_media", "phone", "other")
+            rows = []
+            for source_name in source_names:
+                count, converted = totals.get(source_name, (0, 0))
+                rows.append(
+                    {
+                        "lead_source": source_name,
+                        "lead_count": count,
+                        "enrolled_count": converted,
+                        "conversion_rate": round(converted * 100 / count, 2)
+                        if count
+                        else 0,
+                    }
+                )
+            total_leads = sum(count for count, _ in totals.values())
+            total_enrolled = sum(enrolled for _, enrolled in totals.values())
+            return AnalyticsReport(
+                report_type=report_type,
+                from_date=from_date,
+                to_date=to_date,
+                filters=filters,
+                description="Conversion by lead source for leads created in the selected range. Numerator: leads currently Enrolled; denominator: all matching leads created in range.",
+                metrics={
+                    "lead_count": total_leads,
+                    "enrolled_count": total_enrolled,
+                    "conversion_rate": round(total_enrolled * 100 / total_leads, 2)
+                    if total_leads
+                    else 0,
+                },
+                columns=["lead_source", "lead_count", "enrolled_count", "conversion_rate"],
+                rows=rows,
+                chart_rows=[
+                    {
+                        "label": row["lead_source"],
+                        "value": row["lead_count"],
+                        "conversion_rate": row["conversion_rate"],
+                    }
+                    for row in rows
+                ],
+            )
+
+        students_by_id = {
+            student.id: student
+            for student in self._analytics_records(self._students_by_id, org_id=org_id)
+        }
+        leads_by_id = {
+            lead.id: lead
+            for lead in self._analytics_records(self._leads_by_id, org_id=org_id)
+        }
+        batches_by_id = {
+            batch_record.id: batch_record
+            for batch_record in self._analytics_records(self._batches_by_id, org_id=org_id)
+        }
+
+        if report_type == "fees":
+            fees = self._analytics_records(self._fees_by_id, org_id=org_id)
+            scoped_fee_ids = {
+                fee.id
+                for fee in fees
+                if student_matches(fee.student_id)
+            }
+            payments = self._payments_for_fees(
+                org_id=org_id,
+                fee_ids=scoped_fee_ids,
+                from_date=from_date,
+                to_date=to_date,
+            )
+            payments.sort(key=lambda payment: (payment.payment_date, payment.created_at))
+            balance_by_fee = self._aggregate_fee_payment_totals(org_id=org_id)
+            outstanding = sum(
+                max(0, round(fee.amount - balance_by_fee.get(fee.id, 0), 2))
+                for fee in fees
+                if fee.id in scoped_fee_ids
+            )
+            reversed_payment_ids = self._reversed_payment_ids(
+                org_id=org_id, fee_ids=scoped_fee_ids
+            )
+            fees_by_id = {fee.id: fee for fee in fees}
+            rows = []
+            for payment in payments:
+                fee = fees_by_id.get(payment.fee_id)
+                student = students_by_id.get(payment.student_id)
+                rows.append(
+                    {
+                        "payment_date": payment.payment_date.isoformat(),
+                        "student_name": student.student_name if student else "Unknown student",
+                        "fee_title": fee.title if fee else "Unknown fee",
+                        "method": payment.method,
+                        "record_type": payment.record_type,
+                        "amount": payment.amount,
+                        "net_amount": payment.amount
+                        if payment.record_type == "payment"
+                        else -payment.amount,
+                        "status": "reversed"
+                        if payment.id in reversed_payment_ids
+                        or payment.record_type == "reversal"
+                        else "confirmed",
+                        "receipt_number": payment.receipt_number,
+                    }
+                )
+            collected = round(sum(row["net_amount"] for row in rows), 2)
+            method_totals: dict[str, float] = {}
+            for row in rows:
+                method_totals[row["method"]] = round(
+                    method_totals.get(row["method"], 0) + row["net_amount"], 2
+                )
+            return AnalyticsReport(
+                report_type=report_type,
+                from_date=from_date,
+                to_date=to_date,
+                filters=filters,
+                description="External payments and reversals by payment date; outstanding balance is the current balance of matching fees.",
+                metrics={
+                    "collected_revenue": collected,
+                    "outstanding_fees": round(outstanding, 2),
+                    "payment_records": sum(payment.record_type == "payment" for payment in payments),
+                    "reversal_records": sum(payment.record_type == "reversal" for payment in payments),
+                },
+                columns=[
+                    "payment_date",
+                    "student_name",
+                    "fee_title",
+                    "method",
+                    "record_type",
+                    "amount",
+                    "net_amount",
+                    "status",
+                    "receipt_number",
+                ],
+                rows=rows,
+                chart_rows=[
+                    {"label": method, "value": amount}
+                    for method, amount in sorted(method_totals.items())
+                ],
+            )
+
+        if report_type == "attendance":
+            sessions = self._analytics_records(
+                self._attendance_sessions_by_id,
+                org_id=org_id,
+                date_field="session_date",
+                from_date=from_date,
+                to_date=to_date,
+            )
+            sessions = [
+                session
+                for session in sessions
+                if (not batch or session.batch_id == batch.id)
+                and (
+                    not subject
+                    or (
+                        batches_by_id.get(session.batch_id) is not None
+                        and batches_by_id[session.batch_id].subject.casefold() == subject.casefold()
+                    )
+                )
+            ]
+            session_ids = {session.id for session in sessions}
+            entries = [
+                entry
+                for entry in self._attendance_entries_for_sessions(
+                    org_id=org_id, session_ids=session_ids
+                )
+                if student_matches(entry.student_id)
+            ]
+            entries_by_session: dict[str, list[AttendanceEntryRecord]] = {}
+            for entry in entries:
+                entries_by_session.setdefault(entry.session_id, []).append(entry)
+            rows = []
+            for session in sorted(sessions, key=lambda item: (item.session_date, item.created_at)):
+                batch_record = batches_by_id.get(session.batch_id)
+                session_entries = entries_by_session.get(session.id, [])
+                present_count = sum(entry.status == "Present" for entry in session_entries)
+                late_count = sum(entry.status == "Late" for entry in session_entries)
+                absent_count = sum(entry.status == "Absent" for entry in session_entries)
+                rows.append(
+                    {
+                        "session_date": session.session_date.isoformat(),
+                        "batch": batch_record.name if batch_record else "Unknown batch",
+                        "subject": batch_record.subject if batch_record else "",
+                        "topic": session.topic or "",
+                        "marked_entries": len(session_entries),
+                        "present_count": present_count,
+                        "late_count": late_count,
+                        "absent_count": absent_count,
+                        "attendance_percentage": round(
+                            (present_count + late_count) * 100 / len(session_entries), 2
+                        )
+                        if session_entries
+                        else 0,
+                    }
+                )
+            present = sum(row["present_count"] for row in rows)
+            late = sum(row["late_count"] for row in rows)
+            absent = sum(row["absent_count"] for row in rows)
+            marked = present + late + absent
+            return AnalyticsReport(
+                report_type=report_type,
+                from_date=from_date,
+                to_date=to_date,
+                filters=filters,
+                description="Attendance per batch session; Present and Late count as attended. Empty sessions contribute zero marked entries.",
+                metrics={
+                    "session_count": len(sessions),
+                    "marked_entries": marked,
+                    "present_count": present,
+                    "late_count": late,
+                    "absent_count": absent,
+                    "attendance_percentage": round((present + late) * 100 / marked, 2)
+                    if marked
+                    else 0,
+                },
+                columns=[
+                    "session_date",
+                    "batch",
+                    "subject",
+                    "topic",
+                    "marked_entries",
+                    "present_count",
+                    "late_count",
+                    "absent_count",
+                    "attendance_percentage",
+                ],
+                rows=rows,
+                chart_rows=[
+                    {
+                        "label": f"{row['session_date']} · {row['batch']}",
+                        "value": row["attendance_percentage"],
+                    }
+                    for row in rows
+                ],
+            )
+
+        tests = self._analytics_records(
+            self._tests_by_id,
+            org_id=org_id,
+            date_field="test_date",
+            from_date=from_date,
+            to_date=to_date,
+        )
+        tests = [
+            test
+            for test in tests
+            if (not batch or test.batch_id == batch.id)
+            and (
+                not subject
+                or (
+                    batches_by_id.get(test.batch_id) is not None
+                    and batches_by_id[test.batch_id].subject.casefold() == subject.casefold()
+                )
+            )
+        ]
+        test_by_id = {test.id: test for test in tests}
+        results = [
+            result
+            for result in self._test_results_for_tests(
+                org_id=org_id, test_ids=set(test_by_id)
+            )
+            if student_matches(result.student_id)
+        ]
+        results_by_test: dict[str, list[TestResultRecord]] = {}
+        for result in results:
+            results_by_test.setdefault(result.test_id, []).append(result)
+        rows = []
+        for test in sorted(tests, key=lambda item: (item.test_date, item.created_at)):
+            test_results = results_by_test.get(test.id, [])
+            batch_record = batches_by_id.get(test.batch_id)
+            rows.append(
+                {
+                    "test_date": test.test_date.isoformat(),
+                    "test_title": test.title,
+                    "batch": batch_record.name if batch_record else "Unknown batch",
+                    "subject": batch_record.subject if batch_record else "",
+                    "result_count": len(test_results),
+                    "average_percentage": round(
+                        sum(result.percentage for result in test_results) / len(test_results), 2
+                    )
+                    if test_results
+                    else 0,
+                }
+            )
+        result_count = len(results)
+        average = round(sum(result.percentage for result in results) / result_count, 2) if results else 0
+        return AnalyticsReport(
+            report_type=report_type,
+            from_date=from_date,
+            to_date=to_date,
+            filters=filters,
+            description="Average test percentage by assigned test date. Tests with no matching results are shown with a zero average.",
+            metrics={
+                "test_count": len(tests),
+                "result_count": result_count,
+                "average_percentage": average,
+            },
+            columns=[
+                "test_date",
+                "test_title",
+                "batch",
+                "subject",
+                "result_count",
+                "average_percentage",
+            ],
+            rows=rows,
+            chart_rows=[
+                {"label": row["test_title"], "value": row["average_percentage"]}
+                for row in rows
+            ],
         )
 
 

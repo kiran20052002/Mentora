@@ -68,3 +68,30 @@ payment gateway is integrated.
 MongoDB replica-set deployments write payment records and their fee balance
 aggregate in a transaction. The in-memory test store applies both updates under
 one lock.
+
+## Phase 7: Dashboard and Analytics
+
+Authenticated analytics endpoints are scoped to the current organization.
+Date-range endpoints use inclusive `from_date` and `to_date` boundaries.
+
+- `GET /analytics/dashboard` returns active students, new leads, admission
+  conversion, upcoming trials, current outstanding balances, net collected
+  revenue, attendance, and recent activities.
+- Admission conversion is cohort-based: numerator is leads created in the
+  selected period that are currently in `Enrolled`; denominator is all leads
+  created in that period. A zero denominator yields a zero rate.
+- Active student count and outstanding fees are current snapshots because
+  historical lifecycle and balance snapshots are not stored. Other period
+  metrics (new inquiries, conversion cohort, scheduled trials, revenue,
+  attendance, and activity) use the selected date range.
+- `GET /analytics/reports/{lead_sources|fees|attendance|academics}` returns
+  backend-computed metrics, visualization rows, and filtered table rows.
+  Reports accept `from_date`, `to_date`, `batch_id`, `subject`, and
+  `lead_source` filters where those dimensions apply.
+- `GET /analytics/reports/{report_type}/csv` exports the same filtered rows as
+  CSV. It uses the same organization-scoped report service and protects
+  spreadsheet formula-like text values.
+
+MongoDB analytics reads include organization/date predicates and supporting
+compound indexes. Lead-source conversions and payment balances are grouped
+with aggregation pipelines; report tables only fetch matching report records.

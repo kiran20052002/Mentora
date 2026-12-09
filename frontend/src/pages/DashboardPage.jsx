@@ -3,73 +3,200 @@ import { Link } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { apiRequest } from '../lib/api'
 
+const today = new Date().toISOString().slice(0, 10)
+const monthStart = `${today.slice(0, 7)}-01`
+
+function MetricCard({ label, value, detail, accent = 'indigo' }) {
+  const accentClasses = {
+    indigo: 'text-indigo-700 bg-indigo-50',
+    emerald: 'text-emerald-700 bg-emerald-50',
+    amber: 'text-amber-700 bg-amber-50',
+    sky: 'text-sky-700 bg-sky-50',
+  }
+
+  return (
+    <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      <p className="text-sm font-medium text-slate-500">{label}</p>
+      <p className="mt-2 text-3xl font-bold tracking-tight text-slate-900">{value}</p>
+      <p className={`mt-3 inline-flex rounded-full px-2.5 py-1 text-xs font-medium ${accentClasses[accent]}`}>
+        {detail}
+      </p>
+    </article>
+  )
+}
+
 export function DashboardPage() {
   const { user, organization, token } = useAuth()
-  const [feeSummary, setFeeSummary] = useState(null)
-  const [feeError, setFeeError] = useState('')
+  const [filters, setFilters] = useState({ from_date: monthStart, to_date: today })
+  const [appliedFilters, setAppliedFilters] = useState({ from_date: monthStart, to_date: today })
+  const [metrics, setMetrics] = useState(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
+  const currency = organization?.settings?.currency || 'INR'
 
   useEffect(() => {
-    apiRequest('/fees/summary', { token })
-      .then(setFeeSummary)
-      .catch((err) => setFeeError(err.message || 'Failed to load fee summary.'))
-  }, [token])
+    const params = new URLSearchParams()
+    if (appliedFilters.from_date) params.set('from_date', appliedFilters.from_date)
+    if (appliedFilters.to_date) params.set('to_date', appliedFilters.to_date)
+    let active = true
+    apiRequest(`/analytics/dashboard?${params.toString()}`, { token })
+      .then((data) => {
+        if (active) {
+          setMetrics(data)
+          setError('')
+        }
+      })
+      .catch((err) => {
+        if (active) setError(err.message || 'Failed to load dashboard analytics.')
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [appliedFilters, token])
+
+  const updateFilter = (key, value) =>
+    setFilters((current) => ({ ...current, [key]: value }))
+  const money = (value) => `${currency} ${Number(value || 0).toFixed(2)}`
+  const attendance = metrics?.attendance
+  const attendanceTotal = attendance?.marked_entries || 0
+  const attendanceSegments = [
+    { label: 'Present', count: attendance?.present_count || 0, color: 'bg-emerald-500' },
+    { label: 'Late', count: attendance?.late_count || 0, color: 'bg-amber-400' },
+    { label: 'Absent', count: attendance?.absent_count || 0, color: 'bg-rose-500' },
+  ]
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl bg-white p-6 shadow-sm border border-slate-200">
-        <h1 className="text-2xl font-bold text-slate-900">
-          Welcome back, {user?.name}
-        </h1>
-        <p className="mt-1 text-sm text-slate-600">
-          You are signed in as <span className="font-medium">{user?.role}</span> of{' '}
-          <span className="font-medium">{organization?.name}</span>.
-        </p>
-      </div>
-
-      <div className="grid gap-4 sm:grid-cols-2">
-        <div className="rounded-xl bg-white p-5 shadow-sm border border-slate-200 space-y-2">
-          <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wide">
-            Organization Isolation
-          </h2>
-          <p className="text-lg font-semibold text-slate-900">{organization?.name}</p>
-          <p className="text-xs text-slate-500 font-mono">ID: {organization?.id}</p>
+      <header className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">Dashboard</h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Welcome back, {user?.name}. Organization-wide performance at a glance.
+          </p>
         </div>
+        <Link to="/reports" className="rounded-lg bg-indigo-50 px-3 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-100">
+          Open reports
+        </Link>
+      </header>
 
-        <div className="rounded-xl bg-white p-5 shadow-sm border border-slate-200 flex flex-col justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wide">
-              Workspace Settings
-            </h2>
-            <p className="mt-1 text-sm text-slate-600">
-              Timezone: {organization?.settings?.timezone || 'UTC'} · Currency:{' '}
-              {organization?.settings?.currency || 'INR'}
-            </p>
-          </div>
-          <Link
-            to="/settings/organization"
-            className="inline-flex items-center justify-center rounded-lg bg-indigo-50 px-3 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 w-fit"
-          >
-            Manage organization settings
-          </Link>
-        </div>
-      </div>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (filters.from_date && filters.to_date && filters.from_date > filters.to_date) {
+            setError('Start date cannot be after end date.')
+            return
+          }
+          setError('')
+          setLoading(true)
+          setAppliedFilters(filters)
+        }}
+        className="flex flex-wrap items-end gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+      >
+        <label className="text-sm font-medium text-slate-700">From
+          <input type="date" value={filters.from_date} onChange={(event) => updateFilter('from_date', event.target.value)} className="mt-1 block rounded-lg border border-slate-300 px-3 py-2" />
+        </label>
+        <label className="text-sm font-medium text-slate-700">To
+          <input type="date" value={filters.to_date} onChange={(event) => updateFilter('to_date', event.target.value)} className="mt-1 block rounded-lg border border-slate-300 px-3 py-2" />
+        </label>
+        <button disabled={loading} className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Apply date range</button>
+        <p className="text-xs text-slate-500">Activity, inquiries, admissions, trials, attendance, and revenue use this inclusive period. Student and outstanding-fee totals are current snapshots.</p>
+      </form>
 
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">Fees overview</h2>
-            {feeError ? <p role="alert" className="mt-2 text-sm text-red-700">{feeError}</p> : (
-              <div className="mt-3 grid gap-4 sm:grid-cols-2">
-                <p className="text-sm text-slate-600">Collected revenue <strong className="ml-1 text-lg text-slate-900">{organization?.settings?.currency || 'INR'} {feeSummary?.collected_revenue?.toFixed(2) ?? '—'}</strong></p>
-                <p className="text-sm text-slate-600">Outstanding fees <strong className="ml-1 text-lg text-slate-900">{organization?.settings?.currency || 'INR'} {feeSummary?.outstanding_fees?.toFixed(2) ?? '—'}</strong></p>
+      {error ? <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div> : null}
+      {loading && !metrics ? <p className="rounded-xl bg-white p-5 text-sm text-slate-500">Loading organization analytics...</p> : null}
+
+      {metrics ? (
+        <>
+          <section aria-label="Key metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <MetricCard label="Active students" value={metrics.active_students} detail="Current active roster" accent="emerald" />
+            <MetricCard label="New inquiries" value={metrics.new_inquiries} detail="Created in selected period" accent="sky" />
+            <MetricCard
+              label="Admission conversion"
+              value={`${metrics.admission_conversion_rate.toFixed(2)}%`}
+              detail={`${metrics.admission_conversion_numerator} currently Enrolled / ${metrics.admission_conversion_denominator} leads created in range`}
+            />
+            <MetricCard label="Upcoming trials" value={metrics.upcoming_trial_count} detail="Scheduled from today through period end" accent="amber" />
+            <MetricCard label="Outstanding fees" value={money(metrics.outstanding_fees)} detail="Current open balance" accent="amber" />
+            <MetricCard label="Collected revenue" value={money(metrics.collected_revenue)} detail="Net receipts in selected period" accent="emerald" />
+            <MetricCard label="Attendance" value={`${attendance?.attendance_percentage.toFixed(2) || '0.00'}%`} detail={`${attendance?.sessions || 0} sessions · ${attendanceTotal} marked`} accent="sky" />
+          </section>
+
+          <div className="grid gap-6 xl:grid-cols-2">
+            <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold text-slate-900">Attendance overview</h2>
+                  <p className="text-sm text-slate-500">Present and Late count as attended.</p>
+                </div>
+                <Link to="/attendance" className="text-sm font-semibold text-indigo-700 hover:underline">View attendance</Link>
               </div>
-            )}
+              <div className="flex h-4 overflow-hidden rounded-full bg-slate-100" aria-label="Attendance distribution">
+                {attendanceSegments.map((segment) => (
+                  <div
+                    key={segment.label}
+                    className={segment.color}
+                    style={{ width: `${attendanceTotal ? (segment.count / attendanceTotal) * 100 : 0}%` }}
+                    title={`${segment.label}: ${segment.count}`}
+                  />
+                ))}
+              </div>
+              <div className="grid grid-cols-3 gap-3">
+                {attendanceSegments.map((segment) => (
+                  <div key={segment.label} className="rounded-xl bg-slate-50 p-3">
+                    <p className="text-xs text-slate-500">{segment.label}</p>
+                    <p className="mt-1 text-xl font-bold text-slate-900">{segment.count}</p>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold text-slate-900">Upcoming trials</h2>
+                  <p className="text-sm text-slate-500">Next scheduled sessions within the selected range.</p>
+                </div>
+                <Link to="/trials" className="text-sm font-semibold text-indigo-700 hover:underline">All trials</Link>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {metrics.upcoming_trials.map((trial) => (
+                  <div key={trial.id} className="flex flex-wrap justify-between gap-2 py-3">
+                    <div><p className="font-medium text-slate-900">{trial.student_name}</p><p className="text-sm text-slate-500">{trial.subject} · {trial.batch}</p></div>
+                    <div className="text-right text-sm"><p className="font-semibold text-slate-800">{trial.scheduled_date} · {trial.scheduled_time}</p><p className="text-slate-500">{trial.assigned_tutor}</p></div>
+                  </div>
+                ))}
+                {metrics.upcoming_trials.length === 0 ? <p className="py-6 text-center text-sm text-slate-500">No upcoming trials in this date range.</p> : null}
+              </div>
+            </section>
+
+            <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm xl:col-span-2">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold text-slate-900">Recent activity</h2>
+                  <p className="text-sm text-slate-500">Latest organization activity in the selected period.</p>
+                </div>
+                <Link to="/pipeline" className="text-sm font-semibold text-indigo-700 hover:underline">Open pipeline</Link>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {metrics.recent_activities.map((activity) => (
+                  <article key={activity.id} className="rounded-xl border border-slate-100 bg-slate-50 p-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <p className="font-medium text-slate-900">{activity.title}</p>
+                      <span className="shrink-0 rounded-full bg-white px-2 py-1 text-xs capitalize text-slate-500">{activity.type.replace('_', ' ')}</span>
+                    </div>
+                    {activity.description ? <p className="mt-1 line-clamp-2 text-sm text-slate-600">{activity.description}</p> : null}
+                    <p className="mt-3 text-xs text-slate-500">{activity.created_by_name} · {new Date(activity.created_at).toLocaleString()}</p>
+                  </article>
+                ))}
+                {metrics.recent_activities.length === 0 ? <p className="py-6 text-center text-sm text-slate-500 sm:col-span-2">No recent activities in this date range.</p> : null}
+              </div>
+            </section>
           </div>
-          <Link to="/fees" className="rounded-lg bg-indigo-50 px-3 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-100">
-            Manage fees & payments
-          </Link>
-        </div>
-      </section>
+        </>
+      ) : null}
     </div>
   )
 }

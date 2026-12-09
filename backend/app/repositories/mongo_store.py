@@ -1,7 +1,7 @@
 import json
 import threading
 from collections.abc import Iterator, MutableMapping, MutableSet
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Generic, TypeVar
 
 from pymongo import MongoClient
@@ -17,7 +17,7 @@ from app.schemas.auth import UserRecord
 from app.schemas.batch import BatchRecord
 from app.schemas.contact import ContactRecord
 from app.schemas.fee import FeeRecord, PaymentRecord
-from app.schemas.lead import LeadRecord
+from app.schemas.lead import LeadRecord, LeadSource
 from app.schemas.organization import OrganizationRecord
 from app.schemas.student import StudentRecord
 from app.schemas.trial import TrialRecord
@@ -330,12 +330,236 @@ class MongoStore(InMemoryStore):
         database["test_results"].create_index(
             [("test_id", 1), ("student_id", 1)], unique=True
         )
+        database["test_results"].create_index(
+            [("organization_id", 1), ("test_id", 1)]
+        )
+        database["attendance_entries"].create_index(
+            [("organization_id", 1), ("session_id", 1)]
+        )
         database["payments"].create_index("receipt_number", unique=True)
+        database["payments"].create_index(
+            [("organization_id", 1), ("fee_id", 1), ("record_type", 1)]
+        )
+        database["payments"].create_index(
+            [("organization_id", 1), ("fee_id", 1), ("payment_date", 1)]
+        )
         database["payments"].create_index(
             [("organization_id", 1), ("idempotency_key", 1)],
             unique=True,
             partialFilterExpression={"idempotency_key": {"$type": "string"}},
         )
+        for collection_name, date_field in (
+            ("leads", "created_at"),
+            ("activities", "created_at"),
+            ("trials", "scheduled_date"),
+            ("attendance_sessions", "session_date"),
+            ("tests", "test_date"),
+            ("payments", "payment_date"),
+        ):
+            database[collection_name].create_index(
+                [("organization_id", 1), (date_field, 1)]
+            )
+
+    def _analytics_records(
+        self,
+        records: Any,
+        *,
+        org_id: str,
+        date_field: str | None = None,
+        from_date: date | None = None,
+        to_date: date | None = None,
+    ) -> list[Any]:
+        query: dict[str, Any] = {"organization_id": org_id}
+        if date_field and (from_date or to_date):
+            date_range: dict[str, datetime] = {}
+            if from_date:
+                date_range["$gte"] = datetime.combine(
+                    from_date, time.min, tzinfo=timezone.utc
+                )
+            if to_date:
+                date_range["$lt"] = datetime.combine(
+                    to_date + timedelta(days=1), time.min, tzinfo=timezone.utc
+                )
+            query[date_field] = date_range
+        result = []
+        for document in records.collection.find(query):
+            document["id"] = document.pop("_id")
+            result.append(records.record_type.model_validate(document))
+        return result
+
+    @staticmethod
+    def _records_matching(records: Any, query: dict[str, Any]) -> list[Any]:
+        result = []
+        for document in records.collection.find(query):
+            document["id"] = document.pop("_id")
+            result.append(records.record_type.model_validate(document))
+        return result
+
+    def _attendance_entries_for_sessions(
+        self, *, org_id: str, session_ids: set[str]
+    ) -> list[AttendanceEntryRecord]:
+        if not session_ids:
+            return []
+        return self._records_matching(
+            self._attendance_entries_by_id,
+            {"organization_id": org_id, "session_id": {"$in": list(session_ids)}},
+        )
+
+    def _payments_for_fees(
+        self,
+        *,
+        org_id: str,
+        fee_ids: set[str],
+        from_date: date | None = None,
+        to_date: date | None = None,
+    ) -> list[PaymentRecord]:
+        if not fee_ids:
+            return []
+        query: dict[str, Any] = {
+            "organization_id": org_id,
+            "fee_id": {"$in": list(fee_ids)},
+        }
+        date_range: dict[str, datetime] = {}
+        if from_date:
+            date_range["$gte"] = datetime.combine(
+                from_date, time.min, tzinfo=timezone.utc
+            )
+        if to_date:
+            date_range["$lt"] = datetime.combine(
+                to_date + timedelta(days=1), time.min, tzinfo=timezone.utc
+            )
+        if date_range:
+            query["payment_date"] = date_range
+        return self._records_matching(self._payments_by_id, query)
+
+    def _test_results_for_tests(
+        self, *, org_id: str, test_ids: set[str]
+    ) -> list[TestResultRecord]:
+        if not test_ids:
+            return []
+        return self._records_matching(
+            self._test_results_by_id,
+            {"organization_id": org_id, "test_id": {"$in": list(test_ids)}},
+        )
+
+    def _lead_source_aggregates(
+        self,
+        *,
+        org_id: str,
+        from_date: date | None,
+        to_date: date | None,
+        subject: str | None,
+        preferred_batch: str | None,
+        batch_lead_ids: set[str] | None,
+        lead_source: LeadSource | None,
+    ) -> dict[str, tuple[int, int]]:
+        match: dict[str, Any] = {"organization_id": org_id}
+        created_range: dict[str, datetime] = {}
+        if from_date:
+            created_range["$gte"] = datetime.combine(
+                from_date, time.min, tzinfo=timezone.utc
+            )
+        if to_date:
+            created_range["$lt"] = datetime.combine(
+                to_date + timedelta(days=1), time.min, tzinfo=timezone.utc
+            )
+        if created_range:
+            match["created_at"] = created_range
+        if preferred_batch and batch_lead_ids:
+            match["$or"] = [
+                {"preferred_batch": preferred_batch},
+                {"_id": {"$in": list(batch_lead_ids)}},
+            ]
+        elif preferred_batch:
+            match["preferred_batch"] = preferred_batch
+        if lead_source:
+            match["source"] = lead_source
+        pipeline: list[dict[str, Any]] = [{"$match": match}]
+        if subject:
+            pipeline.append(
+                {
+                    "$match": {
+                        "$expr": {
+                            "$eq": [
+                                {"$toLower": "$subject"},
+                                subject.casefold(),
+                            ]
+                        }
+                    }
+                }
+            )
+        pipeline.append(
+            {
+                "$group": {
+                    "_id": "$source",
+                    "lead_count": {"$sum": 1},
+                    "enrolled_count": {
+                        "$sum": {
+                            "$cond": [{"$eq": ["$stage", "Enrolled"]}, 1, 0]
+                        }
+                    },
+                }
+            }
+        )
+        return {
+            row["_id"]: (row["lead_count"], row["enrolled_count"])
+            for row in self._leads_by_id.collection.aggregate(pipeline)
+            if row.get("_id") is not None
+        }
+
+    def _aggregate_fee_payment_totals(
+        self, *, org_id: str, from_date: date | None = None, to_date: date | None = None
+    ) -> dict[str, float]:
+        match: dict[str, Any] = {"organization_id": org_id}
+        payment_range: dict[str, datetime] = {}
+        if from_date:
+            payment_range["$gte"] = datetime.combine(
+                from_date, time.min, tzinfo=timezone.utc
+            )
+        if to_date:
+            payment_range["$lt"] = datetime.combine(
+                to_date + timedelta(days=1), time.min, tzinfo=timezone.utc
+            )
+        if payment_range:
+            match["payment_date"] = payment_range
+        pipeline = [
+            {"$match": match},
+            {
+                "$group": {
+                    "_id": "$fee_id",
+                    "net_amount": {
+                        "$sum": {
+                            "$cond": [
+                                {"$eq": ["$record_type", "payment"]},
+                                "$amount",
+                                {"$multiply": ["$amount", -1]},
+                            ]
+                        }
+                    },
+                }
+            },
+        ]
+        return {
+            row["_id"]: round(float(row["net_amount"]), 2)
+            for row in self._payments_by_id.collection.aggregate(pipeline)
+            if row.get("_id") is not None
+        }
+
+    def _reversed_payment_ids(self, *, org_id: str, fee_ids: set[str]) -> set[str]:
+        if not fee_ids:
+            return set()
+        return {
+            payment_id
+            for payment_id in self._payments_by_id.collection.distinct(
+                "reverses_payment_id",
+                {
+                    "organization_id": org_id,
+                    "fee_id": {"$in": list(fee_ids)},
+                    "record_type": "reversal",
+                },
+            )
+            if payment_id is not None
+        }
 
     def _persist_fee_payment(self, fee: FeeRecord, payment: PaymentRecord) -> None:
         previous_fee = self._fees_by_id[fee.id]

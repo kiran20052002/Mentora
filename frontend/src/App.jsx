@@ -15,6 +15,7 @@ import { LoginPage } from './pages/LoginPage'
 import { OrganizationSettingsPage } from './pages/OrganizationSettingsPage'
 import { PipelinePage } from './pages/PipelinePage'
 import { RegisterPage } from './pages/RegisterPage'
+import { ReportsPage } from './pages/ReportsPage'
 import { StudentsPage } from './pages/StudentsPage'
 import { TrialsPage } from './pages/TrialsPage'
 
@@ -40,6 +41,7 @@ function App() {
               <Route path="/attendance" element={<AttendancePage />} />
               <Route path="/academics" element={<AcademicsPage />} />
               <Route path="/fees" element={<FeesPage />} />
+              <Route path="/reports" element={<ReportsPage />} />
               <Route path="/students/:studentId/fees" element={<FeesPage />} />
               <Route
                 path="/settings/organization"

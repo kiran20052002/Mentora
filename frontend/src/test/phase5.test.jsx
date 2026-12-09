@@ -143,8 +143,27 @@ describe('Phase 5 fees and external payments', () => {
 
   it('shows backend-calculated collected revenue and outstanding fees on the dashboard', async () => {
     mockApiRequest.mockResolvedValue({
+      from_date: '2026-12-01',
+      to_date: '2026-12-09',
+      active_students: 2,
+      new_inquiries: 3,
+      enrolled_leads: 1,
+      admission_conversion_rate: 33.33,
+      admission_conversion_numerator: 1,
+      admission_conversion_denominator: 3,
+      upcoming_trials: [],
+      upcoming_trial_count: 0,
       collected_revenue: 125.5,
       outstanding_fees: 54,
+      attendance: {
+        sessions: 0,
+        marked_entries: 0,
+        present_count: 0,
+        late_count: 0,
+        absent_count: 0,
+        attendance_percentage: 0,
+      },
+      recent_activities: [],
     })
 
     render(<MemoryRouter><DashboardPage /></MemoryRouter>)

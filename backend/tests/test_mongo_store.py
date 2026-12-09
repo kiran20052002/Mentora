@@ -1,3 +1,5 @@
+from datetime import date, datetime, timezone
+
 import mongomock
 import pytest
 
@@ -5,6 +7,7 @@ from app.core.exceptions import ConflictError
 from app.repositories.mongo_store import MongoStore
 from app.schemas.batch import BatchCreateRequest
 from app.schemas.contact import ContactCreateRequest
+from app.schemas.lead import LeadRecord
 from app.schemas.student import StudentRecord
 
 
@@ -82,3 +85,52 @@ def test_mongodb_store_persists_crm_and_batch_records(monkeypatch: pytest.Monkey
             student_id="another-student",
             org_id=organization.id,
         )
+
+
+def test_mongodb_analytics_uses_scoped_lead_source_aggregation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = mongomock.MongoClient(tz_aware=True)
+    monkeypatch.setattr(
+        "app.repositories.mongo_store.MongoClient",
+        lambda *_args, **_kwargs: client,
+    )
+    store = MongoStore(mongodb_url="mongodb://test", database_name="analytics_test")
+    _, organization = store.create_user_with_organization(
+        name="Analytics Owner",
+        email="mongo-analytics@example.com",
+        hashed_password="hashed",
+        organization_name="Analytics Academy",
+    )
+    now = datetime.now(timezone.utc)
+    report_date = now.date()
+    for lead_id, stage, source in (
+        ("enrolled-lead", "Enrolled", "website"),
+        ("open-lead", "Inquiry", "website"),
+        ("other-source", "Enrolled", "referral"),
+    ):
+        store._leads_by_id[lead_id] = LeadRecord(
+            id=lead_id,
+            organization_id=organization.id,
+            contact_id="contact",
+            student_name=lead_id,
+            grade="Grade 8",
+            subject="Mathematics",
+            source=source,
+            stage=stage,
+            created_at=now,
+            updated_at=now,
+        )
+
+    report = store.get_analytics_report(
+        org_id=organization.id,
+        report_type="lead_sources",
+        from_date=report_date,
+        to_date=report_date,
+        lead_source="website",
+    )
+    assert report.metrics == {
+        "lead_count": 2,
+        "enrolled_count": 1,
+        "conversion_rate": 50,
+    }
