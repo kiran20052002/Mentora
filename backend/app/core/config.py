@@ -12,6 +12,13 @@ class Settings(BaseSettings):
     port: int = 8000
     cors_origins: list[str] = ["http://localhost:5173"]
 
+    jwt_secret_key: str = "dev-insecure-secret-change-in-production"
+    jwt_algorithm: str = "HS256"
+    jwt_access_token_expire_minutes: int = 60
+
+    auth_rate_limit_requests: int = 10
+    auth_rate_limit_window_seconds: int = 60
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
