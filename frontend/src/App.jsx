@@ -2,9 +2,14 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AppLayout } from './components/AppLayout'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { AuthProvider } from './context/AuthContext'
+import { ContactDetailPage } from './pages/ContactDetailPage'
+import { ContactsPage } from './pages/ContactsPage'
 import { DashboardPage } from './pages/DashboardPage'
+import { LeadDetailPage } from './pages/LeadDetailPage'
+import { LeadsPage } from './pages/LeadsPage'
 import { LoginPage } from './pages/LoginPage'
 import { OrganizationSettingsPage } from './pages/OrganizationSettingsPage'
+import { PipelinePage } from './pages/PipelinePage'
 import { RegisterPage } from './pages/RegisterPage'
 
 function App() {
@@ -18,6 +23,11 @@ function App() {
           <Route element={<ProtectedRoute />}>
             <Route element={<AppLayout />}>
               <Route path="/dashboard" element={<DashboardPage />} />
+              <Route path="/contacts" element={<ContactsPage />} />
+              <Route path="/contacts/:contactId" element={<ContactDetailPage />} />
+              <Route path="/leads" element={<LeadsPage />} />
+              <Route path="/leads/:leadId" element={<LeadDetailPage />} />
+              <Route path="/pipeline" element={<PipelinePage />} />
               <Route
                 path="/settings/organization"
                 element={<OrganizationSettingsPage />}

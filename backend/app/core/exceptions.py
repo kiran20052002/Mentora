@@ -47,6 +47,13 @@ class NotFoundError(AppError):
         super().__init__(status.HTTP_404_NOT_FOUND, "not_found", message)
 
 
+class BadRequestError(AppError):
+    """Raised when a request violates domain or state-transition rules."""
+
+    def __init__(self, message: str = "Invalid request.") -> None:
+        super().__init__(status.HTTP_400_BAD_REQUEST, "bad_request", message)
+
+
 class RateLimitExceededError(AppError):
     """Raised when a client exceeds the allowed request rate."""
 

@@ -1,9 +1,30 @@
 from datetime import datetime, timezone
+import math
 import re
 import uuid
 
-from app.core.exceptions import ConflictError
+from app.core.exceptions import (
+    AuthorizationError,
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+)
+from app.schemas.activity import ActivityCreateRequest, ActivityRecord
 from app.schemas.auth import UserRecord
+from app.schemas.contact import (
+    ContactCreateRequest,
+    ContactPublic,
+    ContactRecord,
+    ContactUpdateRequest,
+)
+from app.schemas.lead import (
+    ALLOWED_STAGE_TRANSITIONS,
+    LeadCreateRequest,
+    LeadPublic,
+    LeadRecord,
+    LeadStageTransitionRequest,
+    LeadUpdateRequest,
+)
 from app.schemas.organization import OrganizationRecord, OrganizationSettings
 
 
@@ -12,14 +33,25 @@ def _slugify(name: str) -> str:
     return slug or "organization"
 
 
+def _paginate(items: list, page: int, limit: int) -> tuple[list, int, int]:
+    total = len(items)
+    total_pages = max(1, math.ceil(total / limit)) if total > 0 else 1
+    start = (page - 1) * limit
+    end = start + limit
+    return items[start:end], total, total_pages
+
+
 class InMemoryStore:
-    """In-memory repository for users, organizations, and revoked token IDs."""
+    """In-memory repository for users, organizations, contacts, leads, and activities."""
 
     def __init__(self) -> None:
         self._users_by_id: dict[str, UserRecord] = {}
         self._user_ids_by_email: dict[str, str] = {}
         self._orgs_by_id: dict[str, OrganizationRecord] = {}
         self._revoked_jtis: set[str] = set()
+        self._contacts_by_id: dict[str, ContactRecord] = {}
+        self._leads_by_id: dict[str, LeadRecord] = {}
+        self._activities_by_id: dict[str, ActivityRecord] = {}
 
     def reset(self) -> None:
         """Clear all stored records (used for test isolation)."""
@@ -27,6 +59,11 @@ class InMemoryStore:
         self._user_ids_by_email.clear()
         self._orgs_by_id.clear()
         self._revoked_jtis.clear()
+        self._contacts_by_id.clear()
+        self._leads_by_id.clear()
+        self._activities_by_id.clear()
+
+    # --- Users & Organizations ---
 
     def get_user_by_email(self, email: str) -> UserRecord | None:
         user_id = self._user_ids_by_email.get(email.strip().lower())
@@ -94,6 +131,384 @@ class InMemoryStore:
 
     def is_token_revoked(self, jti: str) -> bool:
         return jti in self._revoked_jtis
+
+    # --- Contacts ---
+
+    def _to_contact_public(self, contact: ContactRecord) -> ContactPublic:
+        lead_count = sum(
+            1
+            for lead in self._leads_by_id.values()
+            if lead.organization_id == contact.organization_id
+            and lead.contact_id == contact.id
+        )
+        return ContactPublic(
+            **contact.model_dump(),
+            lead_count=lead_count,
+        )
+
+    def create_contact(
+        self, *, org_id: str, payload: ContactCreateRequest
+    ) -> ContactPublic:
+        now = datetime.now(timezone.utc)
+        contact = ContactRecord(
+            id=str(uuid.uuid4()),
+            organization_id=org_id,
+            parent_name=payload.parent_name,
+            email=payload.email,
+            phone=payload.phone,
+            notes=payload.notes,
+            student_names=list(dict.fromkeys(payload.student_names)),
+            is_archived=False,
+            created_at=now,
+            updated_at=now,
+        )
+        self._contacts_by_id[contact.id] = contact
+        return self._to_contact_public(contact)
+
+    def get_contact_for_org(self, *, contact_id: str, org_id: str) -> ContactRecord:
+        contact = self._contacts_by_id.get(contact_id)
+        if contact is None:
+            raise NotFoundError("Contact not found.")
+        if contact.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this contact.")
+        return contact
+
+    def get_contact_public_for_org(
+        self, *, contact_id: str, org_id: str
+    ) -> ContactPublic:
+        contact = self.get_contact_for_org(contact_id=contact_id, org_id=org_id)
+        return self._to_contact_public(contact)
+
+    def list_contacts(
+        self,
+        *,
+        org_id: str,
+        search: str | None = None,
+        archived: bool | None = False,
+        page: int = 1,
+        limit: int = 10,
+    ) -> tuple[list[ContactPublic], int, int]:
+        records = [
+            c
+            for c in self._contacts_by_id.values()
+            if c.organization_id == org_id
+        ]
+        if archived is not None:
+            records = [c for c in records if c.is_archived == archived]
+
+        if search and search.strip():
+            q = search.strip().lower()
+            records = [
+                c
+                for c in records
+                if q in c.parent_name.lower()
+                or (c.email and q in c.email.lower())
+                or q in c.phone.lower()
+                or any(q in s.lower() for s in c.student_names)
+            ]
+
+        records.sort(key=lambda c: c.created_at, reverse=True)
+        paged, total, total_pages = _paginate(records, page, limit)
+        return [self._to_contact_public(c) for c in paged], total, total_pages
+
+    def update_contact(
+        self, *, contact_id: str, org_id: str, payload: ContactUpdateRequest
+    ) -> ContactPublic:
+        contact = self.get_contact_for_org(contact_id=contact_id, org_id=org_id)
+        updates = payload.model_dump(exclude_unset=True)
+        if "student_names" in updates and updates["student_names"] is not None:
+            updates["student_names"] = list(dict.fromkeys(updates["student_names"]))
+        updated = contact.model_copy(
+            update={**updates, "updated_at": datetime.now(timezone.utc)}
+        )
+        self._contacts_by_id[contact_id] = updated
+        return self._to_contact_public(updated)
+
+    # --- Leads ---
+
+    def _to_lead_public(self, lead: LeadRecord) -> LeadPublic:
+        contact = self._contacts_by_id.get(lead.contact_id)
+        return LeadPublic(
+            **lead.model_dump(),
+            contact_name=contact.parent_name if contact else None,
+            contact_phone=contact.phone if contact else None,
+        )
+
+    def create_lead(
+        self, *, org_id: str, user: UserRecord, payload: LeadCreateRequest
+    ) -> LeadPublic:
+        contact = self.get_contact_for_org(contact_id=payload.contact_id, org_id=org_id)
+        now = datetime.now(timezone.utc)
+        lead = LeadRecord(
+            id=str(uuid.uuid4()),
+            organization_id=org_id,
+            contact_id=contact.id,
+            student_name=payload.student_name,
+            grade=payload.grade,
+            subject=payload.subject,
+            source=payload.source,
+            preferred_batch=payload.preferred_batch,
+            stage="Inquiry",
+            notes=payload.notes,
+            created_at=now,
+            updated_at=now,
+        )
+        self._leads_by_id[lead.id] = lead
+
+        # Associate student name with parent contact if not already listed
+        if payload.student_name not in contact.student_names:
+            updated_contact = contact.model_copy(
+                update={
+                    "student_names": [*contact.student_names, payload.student_name],
+                    "updated_at": now,
+                }
+            )
+            self._contacts_by_id[contact.id] = updated_contact
+
+        # Record initial stage activity
+        self._record_activity(
+            org_id=org_id,
+            entity_type="lead",
+            entity_id=lead.id,
+            contact_id=contact.id,
+            lead_id=lead.id,
+            activity_type="stage_change",
+            title="Lead created in Inquiry stage",
+            description=f"Student {lead.student_name} ({lead.grade}, {lead.subject}) entered pipeline.",
+            metadata={"from_stage": None, "to_stage": "Inquiry"},
+            user=user,
+        )
+        return self._to_lead_public(lead)
+
+    def get_lead_for_org(self, *, lead_id: str, org_id: str) -> LeadRecord:
+        lead = self._leads_by_id.get(lead_id)
+        if lead is None:
+            raise NotFoundError("Lead not found.")
+        if lead.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this lead.")
+        return lead
+
+    def get_lead_public_for_org(self, *, lead_id: str, org_id: str) -> LeadPublic:
+        lead = self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        return self._to_lead_public(lead)
+
+    def list_leads(
+        self,
+        *,
+        org_id: str,
+        search: str | None = None,
+        stage: str | None = None,
+        source: str | None = None,
+        contact_id: str | None = None,
+        page: int = 1,
+        limit: int = 20,
+    ) -> tuple[list[LeadPublic], int, int]:
+        records = [
+            lead for lead in self._leads_by_id.values() if lead.organization_id == org_id
+        ]
+        if stage:
+            records = [lead for lead in records if lead.stage == stage]
+        if source:
+            records = [lead for lead in records if lead.source == source]
+        if contact_id:
+            records = [lead for lead in records if lead.contact_id == contact_id]
+
+        if search and search.strip():
+            q = search.strip().lower()
+            filtered = []
+            for lead in records:
+                contact = self._contacts_by_id.get(lead.contact_id)
+                parent_match = contact is not None and (
+                    q in contact.parent_name.lower() or q in contact.phone.lower()
+                )
+                if (
+                    q in lead.student_name.lower()
+                    or q in lead.grade.lower()
+                    or q in lead.subject.lower()
+                    or parent_match
+                ):
+                    filtered.append(lead)
+            records = filtered
+
+        records.sort(key=lambda lead: lead.created_at, reverse=True)
+        paged, total, total_pages = _paginate(records, page, limit)
+        return [self._to_lead_public(lead) for lead in paged], total, total_pages
+
+    def update_lead(
+        self, *, lead_id: str, org_id: str, payload: LeadUpdateRequest
+    ) -> LeadPublic:
+        lead = self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        updates = payload.model_dump(exclude_unset=True)
+        if "contact_id" in updates and updates["contact_id"] is not None:
+            self.get_contact_for_org(contact_id=updates["contact_id"], org_id=org_id)
+
+        updated = lead.model_copy(
+            update={**updates, "updated_at": datetime.now(timezone.utc)}
+        )
+        self._leads_by_id[lead_id] = updated
+        return self._to_lead_public(updated)
+
+    def delete_lead(self, *, lead_id: str, org_id: str) -> None:
+        self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        del self._leads_by_id[lead_id]
+
+    def transition_lead_stage(
+        self,
+        *,
+        lead_id: str,
+        org_id: str,
+        user: UserRecord,
+        payload: LeadStageTransitionRequest,
+    ) -> LeadPublic:
+        lead = self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        if payload.stage == lead.stage:
+            raise BadRequestError(f"Lead is already in '{lead.stage}' stage.")
+
+        allowed = ALLOWED_STAGE_TRANSITIONS.get(lead.stage, set())
+        if payload.stage not in allowed:
+            raise BadRequestError(
+                f"Cannot transition lead from '{lead.stage}' to '{payload.stage}'."
+            )
+
+        if payload.stage == "Lost" and not payload.lost_reason:
+            raise BadRequestError(
+                "A lost_reason is required when moving a lead to 'Lost'."
+            )
+
+        from_stage = lead.stage
+        lost_reason = payload.lost_reason if payload.stage == "Lost" else None
+        updated = lead.model_copy(
+            update={
+                "stage": payload.stage,
+                "lost_reason": lost_reason,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        )
+        self._leads_by_id[lead_id] = updated
+
+        desc = f"Moved from {from_stage} to {payload.stage}."
+        if lost_reason:
+            desc = f"{desc} Reason: {lost_reason}"
+
+        self._record_activity(
+            org_id=org_id,
+            entity_type="lead",
+            entity_id=lead.id,
+            contact_id=lead.contact_id,
+            lead_id=lead.id,
+            activity_type="stage_change",
+            title=f"Stage changed: {from_stage} -> {payload.stage}",
+            description=desc,
+            metadata={
+                "from_stage": from_stage,
+                "to_stage": payload.stage,
+                "lost_reason": lost_reason,
+            },
+            user=user,
+        )
+        return self._to_lead_public(updated)
+
+    # --- Activities ---
+
+    def _record_activity(
+        self,
+        *,
+        org_id: str,
+        entity_type: str,
+        entity_id: str,
+        contact_id: str | None,
+        lead_id: str | None,
+        activity_type: str,
+        title: str,
+        description: str | None,
+        metadata: dict | None,
+        user: UserRecord,
+    ) -> ActivityRecord:
+        activity = ActivityRecord(
+            id=str(uuid.uuid4()),
+            organization_id=org_id,
+            entity_type=entity_type,  # type: ignore[arg-type]
+            entity_id=entity_id,
+            contact_id=contact_id,
+            lead_id=lead_id,
+            type=activity_type,  # type: ignore[arg-type]
+            title=title,
+            description=description,
+            metadata=metadata or {},
+            created_by_id=user.id,
+            created_by_name=user.name,
+            created_at=datetime.now(timezone.utc),
+        )
+        self._activities_by_id[activity.id] = activity
+        return activity
+
+    def create_contact_activity(
+        self,
+        *,
+        contact_id: str,
+        org_id: str,
+        user: UserRecord,
+        payload: ActivityCreateRequest,
+    ) -> ActivityRecord:
+        self.get_contact_for_org(contact_id=contact_id, org_id=org_id)
+        return self._record_activity(
+            org_id=org_id,
+            entity_type="contact",
+            entity_id=contact_id,
+            contact_id=contact_id,
+            lead_id=None,
+            activity_type=payload.type,
+            title=payload.title,
+            description=payload.description,
+            metadata={},
+            user=user,
+        )
+
+    def create_lead_activity(
+        self,
+        *,
+        lead_id: str,
+        org_id: str,
+        user: UserRecord,
+        payload: ActivityCreateRequest,
+    ) -> ActivityRecord:
+        lead = self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        return self._record_activity(
+            org_id=org_id,
+            entity_type="lead",
+            entity_id=lead_id,
+            contact_id=lead.contact_id,
+            lead_id=lead_id,
+            activity_type=payload.type,
+            title=payload.title,
+            description=payload.description,
+            metadata={},
+            user=user,
+        )
+
+    def list_contact_activities(
+        self, *, contact_id: str, org_id: str
+    ) -> list[ActivityRecord]:
+        self.get_contact_for_org(contact_id=contact_id, org_id=org_id)
+        items = [
+            a
+            for a in self._activities_by_id.values()
+            if a.organization_id == org_id and a.contact_id == contact_id
+        ]
+        items.sort(key=lambda a: a.created_at, reverse=True)
+        return items
+
+    def list_lead_activities(
+        self, *, lead_id: str, org_id: str
+    ) -> list[ActivityRecord]:
+        self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        items = [
+            a
+            for a in self._activities_by_id.values()
+            if a.organization_id == org_id and a.lead_id == lead_id
+        ]
+        items.sort(key=lambda a: a.created_at, reverse=True)
+        return items
 
 
 store = InMemoryStore()
