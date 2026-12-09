@@ -7,6 +7,7 @@ from app.api.routes.attendance import router as attendance_router
 from app.api.routes.batches import router as batches_router
 from app.api.routes.contacts import router as contacts_router
 from app.api.routes.health import router as health_router
+from app.api.routes.fees import router as fees_router
 from app.api.routes.leads import router as leads_router
 from app.api.routes.organizations import router as organizations_router
 from app.api.routes.students import router as students_router
@@ -44,6 +45,7 @@ def create_app() -> FastAPI:
     app.include_router(batches_router)
     app.include_router(attendance_router)
     app.include_router(academics_router)
+    app.include_router(fees_router)
 
     return app
 

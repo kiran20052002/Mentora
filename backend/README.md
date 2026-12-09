@@ -42,3 +42,29 @@ Authenticated academic routes are scoped to the current organization:
 
 Batch capacity is enforced when assigning students and cannot be reduced below
 the current roster size. Test marks cannot exceed the assigned maximum.
+
+## Phase 5: Fees and Manual Payments
+
+Fee and payment endpoints require authentication and are scoped to the current
+organization. They track payments received outside Mentora only; no online
+payment gateway is integrated.
+
+- `POST /fees` creates a one-time fee or a fee with a due-dated installment
+  schedule whose amounts must equal the fee total. `GET /fees`, `GET /fees/{id}`,
+  and `GET /students/{id}/fees` list or view fees and calculated balances.
+- `POST /fees/{id}/payments` records a confirmed external payment using Cash,
+  UPI, Bank Transfer, or Other. Partial payments are supported. Each request
+  requires a unique `idempotency_key`; the same key and payload safely returns
+  the original payment, while reuse with a different payload is rejected.
+- `GET /payments` supports `student_id`, `fee_id`, `from_date`, `to_date`,
+  `method`, and `status` filters. Receipts are generated as printable,
+  downloadable HTML at `GET /payments/{id}/receipt`.
+- `POST /payments/{id}/reverse` appends a reversal record; confirmed payment
+  records are never edited or deleted. Balances, installment progress, and
+  dashboard totals are calculated from the payment/reversal ledger.
+- `GET /fees/summary` returns collected revenue and outstanding fees for the
+  current organization.
+
+MongoDB replica-set deployments write payment records and their fee balance
+aggregate in a transaction. The in-memory test store applies both updates under
+one lock.

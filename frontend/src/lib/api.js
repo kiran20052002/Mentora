@@ -35,3 +35,28 @@ export async function apiRequest(path, options = {}) {
 
   return data
 }
+
+export async function downloadPaymentReceipt(paymentId, token) {
+  const response = await fetch(
+    `${API_BASE_URL}/payments/${encodeURIComponent(paymentId)}/receipt`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  )
+
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw new Error(
+      data?.error?.message ||
+        data?.detail ||
+        `Request failed with status ${response.status}`
+    )
+  }
+
+  const url = window.URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `receipt-${paymentId}.html`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.URL.revokeObjectURL(url)
+}

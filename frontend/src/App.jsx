@@ -8,6 +8,7 @@ import { AuthProvider } from './context/AuthContext'
 import { ContactDetailPage } from './pages/ContactDetailPage'
 import { ContactsPage } from './pages/ContactsPage'
 import { DashboardPage } from './pages/DashboardPage'
+import { FeesPage } from './pages/FeesPage'
 import { LeadDetailPage } from './pages/LeadDetailPage'
 import { LeadsPage } from './pages/LeadsPage'
 import { LoginPage } from './pages/LoginPage'
@@ -38,6 +39,8 @@ function App() {
               <Route path="/batches" element={<BatchesPage />} />
               <Route path="/attendance" element={<AttendancePage />} />
               <Route path="/academics" element={<AcademicsPage />} />
+              <Route path="/fees" element={<FeesPage />} />
+              <Route path="/students/:studentId/fees" element={<FeesPage />} />
               <Route
                 path="/settings/organization"
                 element={<OrganizationSettingsPage />}

@@ -75,6 +75,7 @@ export function StudentsPage() {
                 <th className="px-4 py-3">Batch</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3">Source Lead</th>
+                <th className="px-4 py-3">Fees</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
@@ -103,6 +104,14 @@ export function StudentsPage() {
                       className="text-xs font-semibold text-indigo-600 hover:underline"
                     >
                       View lead
+                    </Link>
+                  </td>
+                  <td className="px-4 py-3">
+                    <Link
+                      to={`/students/${student.id}/fees`}
+                      className="text-xs font-semibold text-indigo-600 hover:underline"
+                    >
+                      View fees
                     </Link>
                   </td>
                 </tr>

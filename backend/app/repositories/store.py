@@ -1,6 +1,7 @@
 from datetime import date, datetime, timezone
 import math
 import re
+import threading
 import uuid
 
 from app.core.exceptions import (
@@ -44,6 +45,18 @@ from app.schemas.contact import (
     ContactPublic,
     ContactRecord,
     ContactUpdateRequest,
+)
+from app.schemas.fee import (
+    FeeCreateRequest,
+    FeePublic,
+    FeeRecord,
+    FeeStatus,
+    FeeSummary,
+    InstallmentPublic,
+    PaymentCreateRequest,
+    PaymentPublic,
+    PaymentRecord,
+    PaymentReversalRequest,
 )
 from app.schemas.lead import (
     ALLOWED_STAGE_TRANSITIONS,
@@ -99,6 +112,9 @@ class InMemoryStore:
         self._tests_by_id: dict[str, TestRecord] = {}
         self._test_results_by_id: dict[str, TestResultRecord] = {}
         self._test_result_ids_by_test_student: dict[tuple[str, str], str] = {}
+        self._fees_by_id: dict[str, FeeRecord] = {}
+        self._payments_by_id: dict[str, PaymentRecord] = {}
+        self._fee_lock = threading.RLock()
 
     def reset(self) -> None:
         """Clear all stored records (used for test isolation)."""
@@ -120,6 +136,8 @@ class InMemoryStore:
         self._tests_by_id.clear()
         self._test_results_by_id.clear()
         self._test_result_ids_by_test_student.clear()
+        self._fees_by_id.clear()
+        self._payments_by_id.clear()
 
     # --- Users & Organizations ---
 
@@ -1419,6 +1437,314 @@ class InMemoryStore:
                 2,
             ) if results else 0,
             trend=points,
+        )
+
+    # --- Fees and external payment records ---
+
+    def _get_fee_for_org(self, *, fee_id: str, org_id: str) -> FeeRecord:
+        fee = self._fees_by_id.get(fee_id)
+        if fee is None:
+            raise NotFoundError("Fee not found.")
+        if fee.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this fee.")
+        return fee
+
+    def _get_payment_for_org(self, *, payment_id: str, org_id: str) -> PaymentRecord:
+        payment = self._payments_by_id.get(payment_id)
+        if payment is None:
+            raise NotFoundError("Payment not found.")
+        if payment.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this payment.")
+        return payment
+
+    def _fee_paid_amount(self, fee_id: str) -> float:
+        paid = sum(
+            payment.amount
+            if payment.record_type == "payment"
+            else -payment.amount
+            for payment in self._payments_by_id.values()
+            if payment.fee_id == fee_id
+        )
+        return round(paid, 2)
+
+    def _to_fee_public(self, fee: FeeRecord) -> FeePublic:
+        payments = [payment for payment in self._payments_by_id.values() if payment.fee_id == fee.id]
+        paid_total = round(
+            sum(payment.amount if payment.record_type == "payment" else -payment.amount for payment in payments),
+            2,
+        )
+        installment_public = []
+        for installment in fee.installments:
+            installment_paid = round(
+                sum(
+                    payment.amount if payment.record_type == "payment" else -payment.amount
+                    for payment in payments
+                    if payment.installment_id == installment.id
+                ),
+                2,
+            )
+            installment_outstanding = round(installment.amount - installment_paid, 2)
+            installment_public.append(
+                InstallmentPublic(
+                    **installment.model_dump(),
+                    paid_amount=installment_paid,
+                    outstanding_amount=installment_outstanding,
+                    status=self._fee_status(installment_paid, installment.amount),
+                )
+            )
+        outstanding = round(fee.amount - paid_total, 2)
+        student = self._students_by_id[fee.student_id]
+        return FeePublic(
+            **fee.model_dump(exclude={"total_paid", "installments"}),
+            total_paid=paid_total,
+            installments=installment_public,
+            student_name=student.student_name,
+            outstanding_amount=outstanding,
+            status=self._fee_status(paid_total, fee.amount),
+        )
+
+    @staticmethod
+    def _fee_status(paid: float, amount: float) -> FeeStatus:
+        if paid <= 0:
+            return "unpaid"
+        return "paid" if paid >= amount else "partial"
+
+    def create_fee(
+        self, *, org_id: str, user: UserRecord, payload: FeeCreateRequest
+    ) -> FeePublic:
+        student = self._students_by_id.get(payload.student_id)
+        if student is None:
+            raise NotFoundError("Student not found.")
+        if student.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this student.")
+        installments = [
+            {
+                "id": str(uuid.uuid4()),
+                **item.model_dump(),
+            }
+            for item in payload.installments
+        ]
+        if payload.fee_type == "one_time":
+            installments = [
+                {
+                    "id": str(uuid.uuid4()),
+                    "due_date": date.today(),
+                    "amount": payload.amount,
+                }
+            ]
+        fee = FeeRecord(
+            id=str(uuid.uuid4()),
+            organization_id=org_id,
+            student_id=student.id,
+            title=payload.title,
+            fee_type=payload.fee_type,
+            amount=payload.amount,
+            installments=installments,
+            total_paid=0,
+            created_by=user.id,
+            created_at=datetime.now(timezone.utc),
+        )
+        self._fees_by_id[fee.id] = fee
+        return self._to_fee_public(fee)
+
+    def list_fees(
+        self, *, org_id: str, student_id: str | None = None, status_filter: str | None = None
+    ) -> list[FeePublic]:
+        if student_id:
+            self.get_student_public_for_org(student_id=student_id, org_id=org_id)
+        fees = [
+            fee for fee in self._fees_by_id.values()
+            if fee.organization_id == org_id and (student_id is None or fee.student_id == student_id)
+        ]
+        records = [self._to_fee_public(fee) for fee in fees]
+        if status_filter:
+            records = [fee for fee in records if fee.status == status_filter]
+        records.sort(key=lambda fee: fee.created_at, reverse=True)
+        return records
+
+    def get_fee_public_for_org(self, *, fee_id: str, org_id: str) -> FeePublic:
+        return self._to_fee_public(self._get_fee_for_org(fee_id=fee_id, org_id=org_id))
+
+    def _to_payment_public(self, payment: PaymentRecord) -> PaymentPublic:
+        fee = self._fees_by_id[payment.fee_id]
+        student = self._students_by_id[payment.student_id]
+        reversed_by = next(
+            (
+                record.id for record in self._payments_by_id.values()
+                if record.reverses_payment_id == payment.id
+            ),
+            None,
+        )
+        return PaymentPublic(
+            **payment.model_dump(),
+            student_name=student.student_name,
+            fee_title=fee.title,
+            status="reversed" if reversed_by or payment.record_type == "reversal" else "confirmed",
+            reversed_by=reversed_by,
+        )
+
+    def create_payment(
+        self,
+        *,
+        fee_id: str,
+        org_id: str,
+        user: UserRecord,
+        payload: PaymentCreateRequest,
+    ) -> PaymentPublic:
+        with self._fee_lock:
+            fee = self._get_fee_for_org(fee_id=fee_id, org_id=org_id)
+            installment_id = payload.installment_id
+            if fee.fee_type == "one_time":
+                installment_id = fee.installments[0].id
+            elif installment_id is None:
+                raise BadRequestError("Select an installment for this payment.")
+            existing = next(
+                (
+                    payment for payment in self._payments_by_id.values()
+                    if payment.organization_id == org_id
+                    and payment.idempotency_key == payload.idempotency_key
+                ),
+                None,
+            )
+            if existing:
+                if (
+                    existing.fee_id != fee_id
+                    or existing.amount != payload.amount
+                    or existing.method != payload.method
+                    or existing.payment_date != payload.payment_date
+                    or existing.installment_id != installment_id
+                    or existing.notes != payload.notes
+                ):
+                    raise ConflictError("Idempotency key was already used for a different payment request.")
+                return self._to_payment_public(existing)
+            paid = self._fee_paid_amount(fee.id)
+            outstanding = round(fee.amount - paid, 2)
+            if payload.amount > outstanding:
+                raise BadRequestError("Payment amount cannot exceed the outstanding fee balance.")
+            if installment_id:
+                installment = next(
+                    (item for item in fee.installments if item.id == installment_id),
+                    None,
+                )
+                if installment is None:
+                    raise BadRequestError("Installment does not belong to this fee.")
+                installment_paid = round(
+                    sum(
+                        record.amount if record.record_type == "payment" else -record.amount
+                        for record in self._payments_by_id.values()
+                        if record.fee_id == fee.id
+                        and record.installment_id == installment.id
+                    ),
+                    2,
+                )
+                if payload.amount > round(installment.amount - installment_paid, 2):
+                    raise BadRequestError("Payment amount cannot exceed the installment balance.")
+
+            now = datetime.now(timezone.utc)
+            payment = PaymentRecord(
+                id=str(uuid.uuid4()),
+                organization_id=org_id,
+                fee_id=fee.id,
+                student_id=fee.student_id,
+                amount=payload.amount,
+                method=payload.method,
+                payment_date=payload.payment_date,
+                notes=payload.notes,
+                installment_id=installment_id,
+                receipt_number=f"MTR-{org_id[:6].upper()}-{now:%Y}-{uuid.uuid4().hex.upper()}",
+                idempotency_key=payload.idempotency_key,
+                recorded_by=user.id,
+                created_at=now,
+            )
+            updated_fee = fee.model_copy(update={"total_paid": round(paid + payload.amount, 2)})
+            self._persist_fee_payment(updated_fee, payment)
+            return self._to_payment_public(payment)
+
+    def _persist_fee_payment(self, fee: FeeRecord, payment: PaymentRecord) -> None:
+        self._fees_by_id[fee.id] = fee
+        self._payments_by_id[payment.id] = payment
+
+    def reverse_payment(
+        self,
+        *,
+        payment_id: str,
+        org_id: str,
+        user: UserRecord,
+        payload: PaymentReversalRequest,
+    ) -> PaymentPublic:
+        with self._fee_lock:
+            original = self._get_payment_for_org(payment_id=payment_id, org_id=org_id)
+            if original.record_type != "payment":
+                raise ConflictError("Only confirmed payments can be reversed.")
+            if any(record.reverses_payment_id == original.id for record in self._payments_by_id.values()):
+                raise ConflictError("This payment has already been reversed.")
+            fee = self._get_fee_for_org(fee_id=original.fee_id, org_id=org_id)
+            now = datetime.now(timezone.utc)
+            reversal = PaymentRecord(
+                id=str(uuid.uuid4()),
+                organization_id=org_id,
+                fee_id=fee.id,
+                student_id=original.student_id,
+                amount=original.amount,
+                method=original.method,
+                payment_date=now.date(),
+                notes=f"Reversal: {payload.reason}",
+                installment_id=original.installment_id,
+                receipt_number=f"MTR-{org_id[:6].upper()}-{now:%Y}-{uuid.uuid4().hex.upper()}",
+                record_type="reversal",
+                reverses_payment_id=original.id,
+                recorded_by=user.id,
+                created_at=now,
+            )
+            paid = self._fee_paid_amount(fee.id)
+            updated_fee = fee.model_copy(update={"total_paid": round(paid - original.amount, 2)})
+            self._persist_fee_payment(updated_fee, reversal)
+            return self._to_payment_public(reversal)
+
+    def list_payments(
+        self,
+        *,
+        org_id: str,
+        student_id: str | None = None,
+        fee_id: str | None = None,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        method: str | None = None,
+        status_filter: str | None = None,
+    ) -> list[PaymentPublic]:
+        if student_id:
+            self.get_student_public_for_org(student_id=student_id, org_id=org_id)
+        if fee_id:
+            self._get_fee_for_org(fee_id=fee_id, org_id=org_id)
+        records = [
+            payment for payment in self._payments_by_id.values()
+            if payment.organization_id == org_id
+            and (student_id is None or payment.student_id == student_id)
+            and (fee_id is None or payment.fee_id == fee_id)
+            and (from_date is None or payment.payment_date >= from_date)
+            and (to_date is None or payment.payment_date <= to_date)
+            and (method is None or payment.method == method)
+        ]
+        records.sort(key=lambda payment: (payment.payment_date, payment.created_at), reverse=True)
+        result = [self._to_payment_public(payment) for payment in records]
+        if status_filter:
+            result = [payment for payment in result if payment.status == status_filter]
+        return result
+
+    def get_payment_receipt(self, *, payment_id: str, org_id: str) -> tuple[PaymentPublic, FeePublic]:
+        payment = self._get_payment_for_org(payment_id=payment_id, org_id=org_id)
+        return self._to_payment_public(payment), self.get_fee_public_for_org(fee_id=payment.fee_id, org_id=org_id)
+
+    def get_fee_summary(self, *, org_id: str) -> FeeSummary:
+        fees = [fee for fee in self._fees_by_id.values() if fee.organization_id == org_id]
+        collected = sum(self._fee_paid_amount(fee.id) for fee in fees)
+        outstanding = sum(
+            max(0, round(fee.amount - self._fee_paid_amount(fee.id), 2))
+            for fee in fees
+        )
+        return FeeSummary(
+            collected_revenue=round(collected, 2),
+            outstanding_fees=round(outstanding, 2),
         )
 
 

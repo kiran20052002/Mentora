@@ -1,4 +1,5 @@
 import json
+import threading
 from collections.abc import Iterator, MutableMapping, MutableSet
 from datetime import date, datetime, time, timezone
 from typing import Any, Generic, TypeVar
@@ -15,6 +16,7 @@ from app.schemas.attendance import AttendanceEntryRecord, AttendanceSessionRecor
 from app.schemas.auth import UserRecord
 from app.schemas.batch import BatchRecord
 from app.schemas.contact import ContactRecord
+from app.schemas.fee import FeeRecord, PaymentRecord
 from app.schemas.lead import LeadRecord
 from app.schemas.organization import OrganizationRecord
 from app.schemas.student import StudentRecord
@@ -273,6 +275,7 @@ class MongoStore(InMemoryStore):
 
     def __init__(self, *, mongodb_url: str, database_name: str) -> None:
         self.client = MongoClient(mongodb_url, appname="Mentora", tz_aware=True)
+        self._fee_lock = threading.RLock()
         database = self.client[database_name]
         self._users_by_id = MongoRecordMap(database["users"], UserRecord)
         self._user_ids_by_email = MongoValueMap(database["user_email_index"])
@@ -302,6 +305,8 @@ class MongoStore(InMemoryStore):
         self._test_result_ids_by_test_student = MongoValueMap(
             database["test_student_index"]
         )
+        self._fees_by_id = MongoRecordMap(database["fees"], FeeRecord)
+        self._payments_by_id = MongoRecordMap(database["payments"], PaymentRecord)
 
         self._users_by_id.collection.create_index("email", unique=True)
         for collection_name in (
@@ -315,6 +320,8 @@ class MongoStore(InMemoryStore):
             "attendance_entries",
             "tests",
             "test_results",
+            "fees",
+            "payments",
         ):
             database[collection_name].create_index("organization_id")
         database["attendance_entries"].create_index(
@@ -323,3 +330,41 @@ class MongoStore(InMemoryStore):
         database["test_results"].create_index(
             [("test_id", 1), ("student_id", 1)], unique=True
         )
+        database["payments"].create_index("receipt_number", unique=True)
+        database["payments"].create_index(
+            [("organization_id", 1), ("idempotency_key", 1)],
+            unique=True,
+            partialFilterExpression={"idempotency_key": {"$type": "string"}},
+        )
+
+    def _persist_fee_payment(self, fee: FeeRecord, payment: PaymentRecord) -> None:
+        previous_fee = self._fees_by_id[fee.id]
+        fee_document = _bson_value(fee.model_dump(mode="python"))
+        fee_document.pop("id", None)
+        payment_document = _bson_value(payment.model_dump(mode="python"))
+        payment_document.pop("id", None)
+
+        try:
+            with self.client.start_session() as session:
+                with session.start_transaction():
+                    updated = self._fees_by_id.collection.update_one(
+                        {
+                            "_id": fee.id,
+                            "organization_id": fee.organization_id,
+                            "total_paid": previous_fee.total_paid,
+                        },
+                        {"$set": fee_document},
+                        session=session,
+                    )
+                    if updated.matched_count != 1:
+                        raise ConflictError(
+                            "Fee balance changed while recording the payment. Please retry."
+                        )
+                    self._payments_by_id.collection.insert_one(
+                        {"_id": payment.id, **payment_document},
+                        session=session,
+                    )
+        except DuplicateKeyError as exc:
+            if payment.idempotency_key:
+                raise ConflictError("This payment request has already been recorded.") from exc
+            raise ConflictError("A payment receipt with this number already exists.") from exc
