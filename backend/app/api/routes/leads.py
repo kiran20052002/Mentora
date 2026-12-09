@@ -14,6 +14,7 @@ from app.schemas.lead import (
     PaginatedLeadsResponse,
 )
 from app.schemas.organization import OrganizationRecord
+from app.schemas.student import ConvertLeadRequest, StudentPublic
 
 router = APIRouter(prefix="/leads", tags=["leads"])
 
@@ -138,3 +139,23 @@ async def create_lead_activity(
         payload=payload,
     )
     return ActivityPublic.model_validate(record)
+
+
+@router.post(
+    "/{lead_id}/convert",
+    response_model=StudentPublic,
+    status_code=status.HTTP_201_CREATED,
+)
+async def convert_lead_to_student(
+    lead_id: str,
+    payload: ConvertLeadRequest | None = None,
+    current_user: UserRecord = Depends(get_current_user),
+    current_org: OrganizationRecord = Depends(get_current_organization),
+) -> StudentPublic:
+    """Convert a qualified/trial lead into an Active enrolled student."""
+    return store.convert_lead_to_student(
+        lead_id=lead_id,
+        org_id=current_org.id,
+        user=current_user,
+        payload=payload,
+    )

@@ -11,6 +11,8 @@ import { LoginPage } from './pages/LoginPage'
 import { OrganizationSettingsPage } from './pages/OrganizationSettingsPage'
 import { PipelinePage } from './pages/PipelinePage'
 import { RegisterPage } from './pages/RegisterPage'
+import { StudentsPage } from './pages/StudentsPage'
+import { TrialsPage } from './pages/TrialsPage'
 
 function App() {
   return (
@@ -28,6 +30,8 @@ function App() {
               <Route path="/leads" element={<LeadsPage />} />
               <Route path="/leads/:leadId" element={<LeadDetailPage />} />
               <Route path="/pipeline" element={<PipelinePage />} />
+              <Route path="/trials" element={<TrialsPage />} />
+              <Route path="/students" element={<StudentsPage />} />
               <Route
                 path="/settings/organization"
                 element={<OrganizationSettingsPage />}

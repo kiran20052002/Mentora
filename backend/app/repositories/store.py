@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import math
 import re
 import uuid
@@ -26,6 +26,14 @@ from app.schemas.lead import (
     LeadUpdateRequest,
 )
 from app.schemas.organization import OrganizationRecord, OrganizationSettings
+from app.schemas.student import ConvertLeadRequest, StudentPublic, StudentRecord
+from app.schemas.trial import (
+    TrialCreateRequest,
+    TrialOutcomeRequest,
+    TrialPublic,
+    TrialRecord,
+    TrialUpdateRequest,
+)
 
 
 def _slugify(name: str) -> str:
@@ -52,6 +60,9 @@ class InMemoryStore:
         self._contacts_by_id: dict[str, ContactRecord] = {}
         self._leads_by_id: dict[str, LeadRecord] = {}
         self._activities_by_id: dict[str, ActivityRecord] = {}
+        self._trials_by_id: dict[str, TrialRecord] = {}
+        self._students_by_id: dict[str, StudentRecord] = {}
+        self._student_ids_by_lead_id: dict[str, str] = {}
 
     def reset(self) -> None:
         """Clear all stored records (used for test isolation)."""
@@ -62,6 +73,9 @@ class InMemoryStore:
         self._contacts_by_id.clear()
         self._leads_by_id.clear()
         self._activities_by_id.clear()
+        self._trials_by_id.clear()
+        self._students_by_id.clear()
+        self._student_ids_by_lead_id.clear()
 
     # --- Users & Organizations ---
 
@@ -509,6 +523,374 @@ class InMemoryStore:
         ]
         items.sort(key=lambda a: a.created_at, reverse=True)
         return items
+
+    # --- Trials ---
+
+    def _to_trial_public(self, trial: TrialRecord) -> TrialPublic:
+        lead = self._leads_by_id.get(trial.lead_id)
+        contact = (
+            self._contacts_by_id.get(lead.contact_id) if lead else None
+        )
+        return TrialPublic(
+            **trial.model_dump(),
+            student_name=lead.student_name if lead else None,
+            contact_id=lead.contact_id if lead else None,
+            contact_name=contact.parent_name if contact else None,
+        )
+
+    def _ensure_no_trial_conflict(
+        self,
+        *,
+        org_id: str,
+        scheduled_date: date,
+        scheduled_time: str,
+        assigned_tutor: str,
+        lead_id: str,
+        exclude_trial_id: str | None = None,
+    ) -> None:
+        normalized_tutor = assigned_tutor.strip().lower()
+        for existing in self._trials_by_id.values():
+            if existing.organization_id != org_id:
+                continue
+            if exclude_trial_id and existing.id == exclude_trial_id:
+                continue
+            if existing.status != "Scheduled":
+                continue
+            if (
+                existing.scheduled_date == scheduled_date
+                and existing.scheduled_time == scheduled_time
+            ):
+                if existing.assigned_tutor.strip().lower() == normalized_tutor:
+                    raise ConflictError(
+                        f"Tutor '{assigned_tutor}' already has a trial scheduled at {scheduled_date} {scheduled_time}."
+                    )
+                if existing.lead_id == lead_id:
+                    raise ConflictError(
+                        f"This lead already has a trial scheduled at {scheduled_date} {scheduled_time}."
+                    )
+
+    def create_trial(
+        self, *, org_id: str, user: UserRecord, payload: TrialCreateRequest
+    ) -> TrialPublic:
+        lead = self.get_lead_for_org(lead_id=payload.lead_id, org_id=org_id)
+        self._ensure_no_trial_conflict(
+            org_id=org_id,
+            scheduled_date=payload.scheduled_date,
+            scheduled_time=payload.scheduled_time,
+            assigned_tutor=payload.assigned_tutor,
+            lead_id=lead.id,
+        )
+        now = datetime.now(timezone.utc)
+        trial = TrialRecord(
+            id=str(uuid.uuid4()),
+            organization_id=org_id,
+            lead_id=lead.id,
+            scheduled_date=payload.scheduled_date,
+            scheduled_time=payload.scheduled_time,
+            subject=payload.subject,
+            batch=payload.batch,
+            assigned_tutor=payload.assigned_tutor,
+            status="Scheduled",
+            notes=payload.notes,
+            created_at=now,
+            updated_at=now,
+        )
+        self._trials_by_id[trial.id] = trial
+
+        self._record_activity(
+            org_id=org_id,
+            entity_type="lead",
+            entity_id=lead.id,
+            contact_id=lead.contact_id,
+            lead_id=lead.id,
+            activity_type="trial_event",
+            title=f"Trial scheduled: {trial.subject} ({trial.batch})",
+            description=(
+                f"Scheduled on {trial.scheduled_date} at {trial.scheduled_time} "
+                f"with tutor {trial.assigned_tutor}."
+            ),
+            metadata={"trial_id": trial.id, "status": trial.status},
+            user=user,
+        )
+        return self._to_trial_public(trial)
+
+    def get_trial_for_org(self, *, trial_id: str, org_id: str) -> TrialRecord:
+        trial = self._trials_by_id.get(trial_id)
+        if trial is None:
+            raise NotFoundError("Trial not found.")
+        if trial.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this trial.")
+        return trial
+
+    def get_trial_public_for_org(self, *, trial_id: str, org_id: str) -> TrialPublic:
+        trial = self.get_trial_for_org(trial_id=trial_id, org_id=org_id)
+        return self._to_trial_public(trial)
+
+    def list_trials(
+        self,
+        *,
+        org_id: str,
+        status_filter: str | None = None,
+        lead_id: str | None = None,
+        search: str | None = None,
+    ) -> list[TrialPublic]:
+        records = [
+            t for t in self._trials_by_id.values() if t.organization_id == org_id
+        ]
+        if status_filter:
+            records = [t for t in records if t.status == status_filter]
+        if lead_id:
+            records = [t for t in records if t.lead_id == lead_id]
+        if search and search.strip():
+            q = search.strip().lower()
+            filtered = []
+            for t in records:
+                lead = self._leads_by_id.get(t.lead_id)
+                student_match = lead is not None and q in lead.student_name.lower()
+                if (
+                    q in t.subject.lower()
+                    or q in t.batch.lower()
+                    or q in t.assigned_tutor.lower()
+                    or student_match
+                ):
+                    filtered.append(t)
+            records = filtered
+
+        records.sort(key=lambda t: (t.scheduled_date, t.scheduled_time))
+        return [self._to_trial_public(t) for t in records]
+
+    def update_trial(
+        self,
+        *,
+        trial_id: str,
+        org_id: str,
+        user: UserRecord,
+        payload: TrialUpdateRequest,
+    ) -> TrialPublic:
+        trial = self.get_trial_for_org(trial_id=trial_id, org_id=org_id)
+        updates = payload.model_dump(exclude_unset=True)
+        next_date = updates.get("scheduled_date", trial.scheduled_date)
+        next_time = updates.get("scheduled_time", trial.scheduled_time)
+        next_tutor = updates.get("assigned_tutor", trial.assigned_tutor)
+        next_status = updates.get("status", trial.status)
+
+        if next_status == "Scheduled":
+            self._ensure_no_trial_conflict(
+                org_id=org_id,
+                scheduled_date=next_date,
+                scheduled_time=next_time,
+                assigned_tutor=next_tutor,
+                lead_id=trial.lead_id,
+                exclude_trial_id=trial.id,
+            )
+
+        updated = trial.model_copy(
+            update={**updates, "updated_at": datetime.now(timezone.utc)}
+        )
+        self._trials_by_id[trial_id] = updated
+
+        if "status" in updates and updates["status"] != trial.status:
+            lead = self._leads_by_id.get(trial.lead_id)
+            self._record_activity(
+                org_id=org_id,
+                entity_type="lead",
+                entity_id=trial.lead_id,
+                contact_id=lead.contact_id if lead else None,
+                lead_id=trial.lead_id,
+                activity_type="trial_event",
+                title=f"Trial marked as {updated.status}",
+                description=f"Trial on {updated.scheduled_date} at {updated.scheduled_time}.",
+                metadata={"trial_id": trial.id, "status": updated.status},
+                user=user,
+            )
+        return self._to_trial_public(updated)
+
+    def record_trial_outcome(
+        self,
+        *,
+        trial_id: str,
+        org_id: str,
+        user: UserRecord,
+        payload: TrialOutcomeRequest,
+    ) -> TrialPublic:
+        trial = self.get_trial_for_org(trial_id=trial_id, org_id=org_id)
+        updated = trial.model_copy(
+            update={
+                "status": payload.status,
+                "attendance": payload.attendance,
+                "tutor_feedback": payload.tutor_feedback,
+                "parent_feedback": payload.parent_feedback,
+                "outcome": payload.outcome,
+                "follow_up_date": payload.follow_up_date,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        )
+        self._trials_by_id[trial_id] = updated
+
+        lead = self._leads_by_id.get(trial.lead_id)
+        follow_up_note = (
+            f" Follow-up: {payload.follow_up_date}." if payload.follow_up_date else ""
+        )
+        self._record_activity(
+            org_id=org_id,
+            entity_type="lead",
+            entity_id=trial.lead_id,
+            contact_id=lead.contact_id if lead else None,
+            lead_id=trial.lead_id,
+            activity_type="trial_event",
+            title=f"Trial outcome recorded: {payload.outcome}",
+            description=(
+                f"Status: {payload.status}, Attended: {'Yes' if payload.attendance else 'No'}."
+                f"{follow_up_note}"
+            ),
+            metadata={
+                "trial_id": trial.id,
+                "status": payload.status,
+                "outcome": payload.outcome,
+                "attendance": payload.attendance,
+                "follow_up_date": (
+                    payload.follow_up_date.isoformat()
+                    if payload.follow_up_date
+                    else None
+                ),
+            },
+            user=user,
+        )
+        return self._to_trial_public(updated)
+
+    # --- Students & Lead Conversion ---
+
+    def _to_student_public(self, student: StudentRecord) -> StudentPublic:
+        contact = self._contacts_by_id.get(student.contact_id)
+        return StudentPublic(
+            **student.model_dump(),
+            contact_name=contact.parent_name if contact else None,
+            contact_phone=contact.phone if contact else None,
+        )
+
+    def convert_lead_to_student(
+        self,
+        *,
+        lead_id: str,
+        org_id: str,
+        user: UserRecord,
+        payload: ConvertLeadRequest | None = None,
+    ) -> StudentPublic:
+        lead = self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+
+        if lead.id in self._student_ids_by_lead_id:
+            raise ConflictError("Lead has already been converted to a student.")
+
+        if lead.stage not in {"Qualified", "Trial", "Enrolled"}:
+            raise BadRequestError(
+                "Only Qualified, Trial, or Enrolled leads can be converted to students."
+            )
+
+        contact = self.get_contact_for_org(contact_id=lead.contact_id, org_id=org_id)
+        now = datetime.now(timezone.utc)
+        resolved_batch = (
+            payload.batch if payload and payload.batch else lead.preferred_batch
+        )
+        resolved_notes = payload.notes if payload and payload.notes else lead.notes
+
+        student = StudentRecord(
+            id=str(uuid.uuid4()),
+            organization_id=org_id,
+            lead_id=lead.id,
+            contact_id=contact.id,
+            student_name=lead.student_name,
+            grade=lead.grade,
+            subject=lead.subject,
+            batch=resolved_batch,
+            lifecycle_status="Active",
+            notes=resolved_notes,
+            enrolled_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+
+        # Persist atomically in memory and preserve original lead & history
+        self._students_by_id[student.id] = student
+        self._student_ids_by_lead_id[lead.id] = student.id
+
+        if lead.stage != "Enrolled":
+            previous_stage = lead.stage
+            updated_lead = lead.model_copy(
+                update={"stage": "Enrolled", "updated_at": now}
+            )
+            self._leads_by_id[lead.id] = updated_lead
+            self._record_activity(
+                org_id=org_id,
+                entity_type="lead",
+                entity_id=lead.id,
+                contact_id=contact.id,
+                lead_id=lead.id,
+                activity_type="stage_change",
+                title=f"Stage changed: {previous_stage} -> Enrolled",
+                description="Lead converted to an Active student.",
+                metadata={
+                    "from_stage": previous_stage,
+                    "to_stage": "Enrolled",
+                    "student_id": student.id,
+                },
+                user=user,
+            )
+
+        if lead.student_name not in contact.student_names:
+            self._contacts_by_id[contact.id] = contact.model_copy(
+                update={
+                    "student_names": [*contact.student_names, lead.student_name],
+                    "updated_at": now,
+                }
+            )
+
+        self._record_activity(
+            org_id=org_id,
+            entity_type="contact",
+            entity_id=contact.id,
+            contact_id=contact.id,
+            lead_id=lead.id,
+            activity_type="trial_event",
+            title=f"Student enrolled: {student.student_name}",
+            description=f"Lifecycle status set to Active ({student.grade}, {student.subject}).",
+            metadata={"student_id": student.id, "lifecycle_status": "Active"},
+            user=user,
+        )
+        return self._to_student_public(student)
+
+    def list_students(
+        self,
+        *,
+        org_id: str,
+        lifecycle_status: str | None = None,
+        search: str | None = None,
+    ) -> list[StudentPublic]:
+        records = [
+            s for s in self._students_by_id.values() if s.organization_id == org_id
+        ]
+        if lifecycle_status:
+            records = [s for s in records if s.lifecycle_status == lifecycle_status]
+        if search and search.strip():
+            q = search.strip().lower()
+            records = [
+                s
+                for s in records
+                if q in s.student_name.lower()
+                or q in s.grade.lower()
+                or q in s.subject.lower()
+            ]
+        records.sort(key=lambda s: s.enrolled_at, reverse=True)
+        return [self._to_student_public(s) for s in records]
+
+    def get_student_public_for_org(
+        self, *, student_id: str, org_id: str
+    ) -> StudentPublic:
+        student = self._students_by_id.get(student_id)
+        if student is None:
+            raise NotFoundError("Student not found.")
+        if student.organization_id != org_id:
+            raise AuthorizationError("You do not have access to this student.")
+        return self._to_student_public(student)
 
 
 store = InMemoryStore()

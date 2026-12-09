@@ -19,6 +19,8 @@ export function LeadDetailPage() {
   const [targetStage, setTargetStage] = useState('Inquiry')
   const [lostReason, setLostReason] = useState('')
   const [transitioning, setTransitioning] = useState(false)
+  const [converting, setConverting] = useState(false)
+  const [convertedStudent, setConvertedStudent] = useState(null)
 
   const loadData = useCallback(async () => {
     setLoading(true)
@@ -76,6 +78,25 @@ export function LeadDetailPage() {
       body: payload,
     })
     setActivities((prev) => [created, ...prev])
+  }
+
+  const handleConvertToStudent = async () => {
+    if (!lead) return
+    setError('')
+    setConverting(true)
+    try {
+      const student = await apiRequest(`/leads/${lead.id}/convert`, {
+        method: 'POST',
+        token,
+        body: { batch: lead.preferred_batch || null },
+      })
+      setConvertedStudent(student)
+      await loadData()
+    } catch (err) {
+      setError(err.message || 'Failed to convert lead to student.')
+    } finally {
+      setConverting(false)
+    }
   }
 
   if (loading) {
@@ -202,6 +223,31 @@ export function LeadDetailPage() {
               {transitioning ? 'Updating...' : 'Update stage'}
             </button>
           </form>
+
+          <div className="rounded-2xl bg-white p-6 shadow-sm border border-slate-200 space-y-3">
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+              Enrollment
+            </h2>
+            {convertedStudent ? (
+              <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800 space-y-1">
+                <p className="font-semibold">
+                  Enrolled as Active student ({convertedStudent.student_name})
+                </p>
+                <Link to="/students" className="font-semibold underline">
+                  View in Students
+                </Link>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={converting}
+                onClick={handleConvertToStudent}
+                className="w-full rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
+              >
+                {converting ? 'Converting...' : 'Convert to Active Student'}
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="lg:col-span-2">
