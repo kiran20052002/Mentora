@@ -48,8 +48,16 @@ class OutstandingFeeSearchArgs(BaseModel):
     limit: int = Field(default=20, ge=1, le=100)
 
 
+class MaintenanceActionArgs(BaseModel):
+    confirm: bool = Field(
+        default=True,
+        description="Explicit organization-scoped maintenance authorization.",
+    )
+    limit: int = Field(default=500, ge=1, le=500)
+
+
 class CRMToolFactory:
-    """Create read-only tools whose data access is pinned to one authenticated org."""
+    """Create organization-scoped CRM tools and explicit maintenance actions."""
 
     def __init__(self, *, store: InMemoryStore, org_id: str) -> None:
         self._store = store
@@ -383,6 +391,87 @@ class CRMToolFactory:
                 total=len(results),
             )
 
+        @tool("process_due_reminders", args_schema=MaintenanceActionArgs)
+        def process_due_reminders(confirm: bool = True, limit: int = 500) -> str:
+            """Process due fee and trial reminders for the authenticated organization."""
+            if not confirm:
+                return json.dumps(
+                    {
+                        "status": "confirmation_required",
+                        "message": "Set confirm=true to process due reminders.",
+                        "filters": {"organization_id": org_id},
+                        "records": [],
+                        "total": 0,
+                    }
+                )
+            from app.services.maintenance import process_due_reminders as process
+
+            result = process(limit=limit, org_id=org_id)
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "filters": {"organization_id": org_id, "limit": limit},
+                    "records": [{"action": "due_reminders", **result}],
+                    "total": sum(result.values()),
+                }
+            )
+
+        @tool("generate_low_attendance_alerts", args_schema=MaintenanceActionArgs)
+        def generate_low_attendance_alerts(
+            confirm: bool = True,
+            limit: int = 500,
+        ) -> str:
+            """Generate low-attendance notifications for the authenticated organization."""
+            if not confirm:
+                return json.dumps(
+                    {
+                        "status": "confirmation_required",
+                        "message": "Set confirm=true to generate low-attendance alerts.",
+                        "filters": {"organization_id": org_id},
+                        "records": [],
+                        "total": 0,
+                    }
+                )
+            from app.services.maintenance import run_low_attendance_checks
+
+            created = run_low_attendance_checks(org_id=org_id)
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "filters": {"organization_id": org_id},
+                    "records": [{"action": "low_attendance_alerts", "created": created}],
+                    "total": created,
+                }
+            )
+
+        @tool("generate_weekly_summaries", args_schema=MaintenanceActionArgs)
+        def generate_weekly_summaries(
+            confirm: bool = True,
+            limit: int = 500,
+        ) -> str:
+            """Generate weekly institute summary notifications for the authenticated organization."""
+            if not confirm:
+                return json.dumps(
+                    {
+                        "status": "confirmation_required",
+                        "message": "Set confirm=true to generate weekly summaries.",
+                        "filters": {"organization_id": org_id},
+                        "records": [],
+                        "total": 0,
+                    }
+                )
+            from app.services.maintenance import run_weekly_summaries
+
+            created = run_weekly_summaries(org_id=org_id)
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "filters": {"organization_id": org_id},
+                    "records": [{"action": "weekly_summaries", "created": created}],
+                    "total": created,
+                }
+            )
+
         return [
             search_leads,
             search_students,
@@ -395,6 +484,9 @@ class CRMToolFactory:
             list_retention_indicators,
             get_organization_fee_summary,
             search_students_with_outstanding_fees,
+            process_due_reminders,
+            generate_low_attendance_alerts,
+            generate_weekly_summaries,
         ]
 
 

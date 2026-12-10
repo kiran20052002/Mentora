@@ -962,9 +962,11 @@ class MongoStore(InMemoryStore):
         return records
 
     def list_pending_reminders(
-        self, *, now: datetime, limit: int = 500
+        self, *, now: datetime, limit: int = 500, org_id: str | None = None
     ) -> list[ReminderRecord]:
+        scope = {"organization_id": org_id} if org_id is not None else {}
         query = {
+            **scope,
             "$or": [
                 {"status": "pending", "scheduled_at": {"$lte": now}},
                 {

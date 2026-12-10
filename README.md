@@ -75,8 +75,6 @@ Mentora brings all these activities together in one easy-to-use platform. Tutors
 - Generate and review retention insights
 - Approve, edit, or send supported AI email drafts
 
-The Mentora Agent is read-only. It searches and analyzes CRM data but does not change records or perform admissions, attendance, fee, or payment actions.
-
 ### Notifications and Reminders
 
 - Receive in-app notifications
@@ -84,7 +82,7 @@ The Mentora Agent is read-only. It searches and analyzes CRM data but does not c
 - Mark notifications or unread notifications as read
 - Create fee and trial follow-up reminders
 - Send reminder emails through configured SMTP
-- Run scheduled reminder recovery, low-attendance checks, and weekly institute summaries through Celery
+- Generate low-attendance alerts and weekly summaries on demand through Mentora Agent capabilities
 - Receive real-time updates through Socket.IO
 
 ### Accounts and Organization
@@ -106,7 +104,7 @@ The Mentora Agent is read-only. It searches and analyzes CRM data but does not c
 - JWT and bcrypt
 - Groq-compatible OpenAI API integration
 - LangGraph and LangChain tools
-- Redis and Celery
+- On-demand maintenance through the Mentora Agent
 - SMTP email delivery
 - Python Socket.IO
 
@@ -127,7 +125,7 @@ The Mentora Agent is read-only. It searches and analyzes CRM data but does not c
 - Node.js 20.19 or later
 - npm
 - MongoDB
-- Redis or Redis Cloud
+- A public HTTPS backend URL
 - An SMTP provider
 - A Groq/OpenAI-compatible API key for AI features
 
@@ -212,7 +210,7 @@ The Mentora Agent is read-only. It searches and analyzes CRM data but does not c
 
 ## Environment Variables
 
-The backend template is [`backend/.env.example`](./backend/.env.example). Configure MongoDB, Redis, SMTP, JWT, CORS, and AI values before starting the application.
+The backend template is [`backend/.env.example`](./backend/.env.example). Configure MongoDB, SMTP, JWT, CORS, AI, and maintenance values before starting the application.
 
 ```env
 CORS_ORIGINS=http://localhost:5173
@@ -237,13 +235,6 @@ SMTP_PASSWORD=your-smtp-password
 SMTP_SENDER_EMAIL=noreply@example.com
 SMTP_USE_TLS=true
 SMTP_TIMEOUT_SECONDS=15
-
-REDIS_HOST=your-managed-redis-host
-REDIS_PORT=6379
-REDIS_USERNAME=default
-REDIS_PASSWORD=your-redis-password
-REDIS_TLS=true
-REMINDER_RECOVERY_INTERVAL_SECONDS=60
 ```
 
 The frontend template is [`frontend/.env.example`](./frontend/.env.example):
@@ -252,21 +243,31 @@ The frontend template is [`frontend/.env.example`](./frontend/.env.example):
 VITE_API_BASE_URL=http://127.0.0.1:8000
 ```
 
-Do not commit `.env` files or secrets. Keep Redis connection details, SMTP passwords, JWT secrets, MongoDB credentials, and AI API keys outside source control.
+Do not commit `.env` files or secrets. Keep SMTP passwords, JWT secrets, MongoDB credentials, and AI API keys outside source control.
 
-### Background Workers
+### On-Demand Maintenance Through the Agent
 
-Configure a managed Redis instance and run the Celery worker from the `backend` directory:
+The Mentora Agent can process due reminders and generate low-attendance or weekly-summary notifications on explicit user request. These organization-scoped actions run synchronously and require no Redis, Celery, cron service, or background worker.
 
-```bash
-celery -A app.services.jobs.celery_app worker --pool=solo --loglevel=info
-```
+Available maintenance requests include:
 
-Run the scheduler in a separate terminal:
+- `Process due reminders`
+- `Generate low-attendance alerts`
+- `Generate the weekly institute summary`
 
-```bash
-celery -A app.services.jobs.celery_app beat --loglevel=info
-```
+Due-reminder processing checks MongoDB for reminders that are due and sends their fee or trial follow-up emails through the configured SMTP provider. It also updates reminder status and creates delivery notifications.
+
+Low-attendance processing creates notifications for students with fewer than three marked classes or less than 75 percent attendance over the previous 30 days.
+
+Weekly-summary processing creates one in-app summary notification per active organization user for the current ISO week. Notifications can be viewed under **Notifications** and link to the **Reports** page.
+
+Maintenance actions are organization-scoped and deduplicated. They execute only when initiated by an authenticated Mentora Agent user.
+
+### Deployment
+
+Deploy the FastAPI backend on Render, the React frontend on Vercel, and MongoDB on MongoDB Atlas. Configure SMTP and Groq/OpenAI credentials through environment variables. On-demand maintenance runs when an authenticated user requests it from the Mentora Agent.
+
+Because maintenance is user-triggered, due reminders are not sent automatically at an exact scheduled time. They are processed whenever the user explicitly asks the agent to process due reminders.
 
 ## Usage
 
@@ -278,8 +279,9 @@ celery -A app.services.jobs.celery_app beat --loglevel=info
 6. Create attendance sessions and record test results.
 7. Create fees, record payments, and download or email receipts.
 8. Review dashboard metrics and export filtered reports.
-9. Use the Mentora Agent to query organization CRM data.
-10. Use the AI email workflows to draft, review, approve, and send supported emails.
+9. Use the Mentora Agent to query organization CRM data, process due reminders, generate low-attendance alerts, or generate weekly institute summaries.
+10. Generate follow-up or fee-reminder email drafts with AI, review and edit them, approve them, and send them through SMTP.
+11. Open **Notifications** to review generated low-attendance alerts, weekly summaries, and sent-reminder updates.
 
 ## Project Structure
 

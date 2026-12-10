@@ -9,6 +9,9 @@ const suggestedRequests = [
   'Show the students with outstanding fees.',
   'Which students may need retention attention?',
   'Summarize the current trial pipeline.',
+  'Process due reminders.',
+  'Generate low-attendance alerts.',
+  'Generate the weekly institute summary.',
 ]
 
 export function AIAssistantPage() {

@@ -262,18 +262,19 @@ class InMemoryStore:
         )
 
     def list_pending_reminders(
-        self, *, now: datetime, limit: int = 500
+        self, *, now: datetime, limit: int = 500, org_id: str | None = None
     ) -> list[ReminderRecord]:
         records = [
             item
             for item in self._reminders_by_id.values()
-            if (
-                item.status == "pending" and item.scheduled_at <= now
-            )
-            or (
-                item.status == "sending"
-                and item.locked_until is not None
-                and item.locked_until <= now
+            if (org_id is None or item.organization_id == org_id)
+            and (
+                (item.status == "pending" and item.scheduled_at <= now)
+                or (
+                    item.status == "sending"
+                    and item.locked_until is not None
+                    and item.locked_until <= now
+                )
             )
         ]
         return sorted(records, key=lambda item: item.scheduled_at)[:limit]

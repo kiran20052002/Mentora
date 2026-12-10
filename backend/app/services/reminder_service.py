@@ -3,27 +3,11 @@ import logging
 import uuid
 from zoneinfo import ZoneInfo
 
-from kombu.exceptions import OperationalError as KombuOperationalError
-from redis.exceptions import RedisError
-
 from app.core.exceptions import BadRequestError
 from app.repositories.store import InMemoryStore, store
 from app.schemas.notifications import FeeReminderCreateRequest, ReminderRecord
-from app.services.job_tasks import send_fee_reminder, send_trial_follow_up
 
 logger = logging.getLogger(__name__)
-
-
-def _enqueue(reminder: ReminderRecord) -> None:
-    task = send_fee_reminder if reminder.kind == "fee" else send_trial_follow_up
-    try:
-        task.apply_async(args=[reminder.id], eta=reminder.scheduled_at)
-    except (KombuOperationalError, RedisError, RuntimeError) as exc:
-        logger.warning(
-            "Reminder %s was persisted but could not be queued: %s",
-            reminder.id,
-            type(exc).__name__,
-        )
 
 
 def schedule_fee_reminder(
@@ -68,8 +52,6 @@ def schedule_fee_reminder(
             updated_at=now,
         )
     )
-    if reminder.status == "pending":
-        _enqueue(reminder)
     return reminder
 
 
@@ -119,6 +101,4 @@ def schedule_trial_followup(
             updated_at=now,
         )
     )
-    if reminder.status == "pending":
-        _enqueue(reminder)
     return reminder
