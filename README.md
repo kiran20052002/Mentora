@@ -172,6 +172,10 @@ The Mentora Agent is read-only. It searches and analyzes CRM data but does not c
    cp .env.example .env
    ```
 
+   The `.env.example` file is only a template. This command creates `.env`, where your actual
+   credentials and local configuration should be stored. On Windows PowerShell, you can use
+   `Copy-Item .env.example .env` instead.
+
 3. **Set up the frontend**
 
    Open a second terminal:
@@ -181,6 +185,8 @@ The Mentora Agent is read-only. It searches and analyzes CRM data but does not c
    npm install
    cp .env.example .env
    ```
+
+   `.env.example` is the template; `.env` is the local configuration file used by Vite.
 
 4. **Start Mentora**
 
