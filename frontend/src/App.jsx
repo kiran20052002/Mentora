@@ -14,6 +14,7 @@ import { LeadDetailPage } from './pages/LeadDetailPage'
 import { LeadsPage } from './pages/LeadsPage'
 import { LoginPage } from './pages/LoginPage'
 import { OrganizationSettingsPage } from './pages/OrganizationSettingsPage'
+import { NotificationsPage } from './pages/NotificationsPage'
 import { PipelinePage } from './pages/PipelinePage'
 import { RegisterPage } from './pages/RegisterPage'
 import { ReportsPage } from './pages/ReportsPage'
@@ -49,6 +50,7 @@ function App() {
                 path="/settings/organization"
                 element={<OrganizationSettingsPage />}
               />
+              <Route path="/notifications" element={<NotificationsPage />} />
             </Route>
           </Route>
 

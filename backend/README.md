@@ -158,3 +158,30 @@ last 30 days up to 15. An attended trial with an interested/follow-up/enrolled
 outcome adds 15; a not-interested trial subtracts 15. The final score is clamped
 to 0–100. Stored factors include all applied weights; the LLM only explains
 those factors and does not calculate the score.
+
+## Phase 6: Reminders, Email, and Notifications
+
+Email is sent through the backend SMTP adapter. Fee reminders and trial
+follow-ups use persistent MongoDB records and Celery queues; a periodic recovery
+task re-enqueues pending reminders and expired worker claims. Configure
+`REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, and `REDIS_PASSWORD` from the
+managed Redis Cloud database settings. `REDIS_PASSWORD` is the database
+password (not the Redis Cloud account-management API key); `REDIS_TLS` must
+remain `true`. The backend constructs a TLS Redis connection URL for
+Celery. `CELERY_RESULT_BACKEND` is optional and defaults to the same managed
+Redis database. Never put these backend credentials in frontend settings.
+
+Run a Celery worker for each named queue and a separate beat scheduler:
+
+```powershell
+celery -A app.services.jobs:celery_app worker -Q fee_reminders --loglevel=INFO
+celery -A app.services.jobs:celery_app worker -Q trial_followups --loglevel=INFO
+celery -A app.services.jobs:celery_app worker -Q maintenance --loglevel=INFO
+celery -A app.services.jobs:celery_app beat --loglevel=INFO
+```
+
+Authenticated `/notifications` endpoints provide in-app notification listing,
+unread counts, and mark-as-read operations. `POST /reminders/fees` schedules an
+organization-scoped fee reminder. Authenticated Socket.IO clients receive
+notification and dashboard events in user- and organization-specific rooms.
+The low-attendance and weekly institute summary jobs run on Celery Beat.

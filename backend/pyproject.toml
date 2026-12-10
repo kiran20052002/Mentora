@@ -19,6 +19,8 @@ dependencies = [
     "langgraph>=0.2.0",
     "langchain-openai>=0.3.0",
     "openai>=1.55.0",
+    "celery[redis]>=5.4.0",
+    "python-socketio[asgi]>=5.12.0",
 ]
 
 [project.optional-dependencies]

@@ -1,9 +1,10 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import math
 import re
 import threading
 from typing import Any
 import uuid
+from zoneinfo import ZoneInfo
 
 from app.core.exceptions import (
     AuthorizationError,
@@ -78,6 +79,7 @@ from app.schemas.lead import (
     LeadUpdateRequest,
 )
 from app.schemas.organization import OrganizationRecord, OrganizationSettings
+from app.schemas.notifications import EmailDeliveryRecord, NotificationRecord, ReminderRecord
 from app.schemas.student import ConvertLeadRequest, StudentPublic, StudentRecord
 from app.schemas.trial import (
     TrialCreateRequest,
@@ -126,6 +128,10 @@ class InMemoryStore:
         self._fees_by_id: dict[str, FeeRecord] = {}
         self._payments_by_id: dict[str, PaymentRecord] = {}
         self._fee_lock = threading.RLock()
+        self._notifications_by_id: dict[str, NotificationRecord] = {}
+        self._reminders_by_id: dict[str, ReminderRecord] = {}
+        self._email_deliveries_by_id: dict[str, EmailDeliveryRecord] = {}
+        self._notification_lock = threading.RLock()
         self._ai_scores_by_id: dict[str, LeadScoreRecord] = {}
         self._ai_drafts_by_id: dict[str, AIDraftRecord] = {}
         self._ai_retention_insights_by_id: dict[str, RetentionInsightRecord] = {}
@@ -155,11 +161,210 @@ class InMemoryStore:
         self._test_result_ids_by_test_student.clear()
         self._fees_by_id.clear()
         self._payments_by_id.clear()
+        self._notifications_by_id.clear()
+        self._reminders_by_id.clear()
+        self._email_deliveries_by_id.clear()
         self._ai_scores_by_id.clear()
         self._ai_drafts_by_id.clear()
         self._ai_retention_insights_by_id.clear()
         self._ai_usage_by_id.clear()
         self._ai_usage_windows.clear()
+
+    def create_notification(self, record: NotificationRecord) -> NotificationRecord:
+        with self._notification_lock:
+            if record.dedupe_key:
+                existing = next(
+                    (
+                        item
+                        for item in self._notifications_by_id.values()
+                        if item.organization_id == record.organization_id
+                        and item.user_id == record.user_id
+                        and item.dedupe_key == record.dedupe_key
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    return existing
+            return self._notifications_by_id.setdefault(record.id, record)
+
+    def list_notifications(
+        self, *, org_id: str, user_id: str, unread_only: bool = False
+    ) -> list[NotificationRecord]:
+        records = [
+            item
+            for item in self._notifications_by_id.values()
+            if item.organization_id == org_id
+            and item.user_id == user_id
+            and (not unread_only or not item.is_read)
+        ]
+        return sorted(records, key=lambda item: item.created_at, reverse=True)
+
+    def unread_notification_count(self, *, org_id: str, user_id: str) -> int:
+        return sum(
+            1
+            for item in self._notifications_by_id.values()
+            if item.organization_id == org_id
+            and item.user_id == user_id
+            and not item.is_read
+        )
+
+    def mark_notification_read(
+        self, *, notification_id: str, org_id: str, user_id: str
+    ) -> NotificationRecord:
+        with self._notification_lock:
+            record = self._notifications_by_id.get(notification_id)
+            if record is None or record.organization_id != org_id or record.user_id != user_id:
+                raise NotFoundError("Notification not found.")
+            if not record.is_read:
+                record = record.model_copy(
+                    update={"is_read": True, "read_at": datetime.now(timezone.utc)}
+                )
+                self._notifications_by_id[notification_id] = record
+            return record
+
+    def save_reminder(self, record: ReminderRecord) -> ReminderRecord:
+        with self._notification_lock:
+            existing = next(
+                (
+                    item
+                    for item in self._reminders_by_id.values()
+                    if item.organization_id == record.organization_id
+                    and item.idempotency_key == record.idempotency_key
+                ),
+                None,
+            )
+            if existing is not None:
+                return existing
+            self._reminders_by_id[record.id] = record
+            return record
+
+    def get_reminder(self, reminder_id: str) -> ReminderRecord | None:
+        return self._reminders_by_id.get(reminder_id)
+
+    def list_reminders(self, *, org_id: str, user_id: str) -> list[ReminderRecord]:
+        return sorted(
+            [
+                item
+                for item in self._reminders_by_id.values()
+                if item.organization_id == org_id and item.user_id == user_id
+            ],
+            key=lambda item: item.scheduled_at,
+            reverse=True,
+        )
+
+    def list_pending_reminders(
+        self, *, now: datetime, limit: int = 500
+    ) -> list[ReminderRecord]:
+        records = [
+            item
+            for item in self._reminders_by_id.values()
+            if (
+                item.status == "pending" and item.scheduled_at <= now
+            )
+            or (
+                item.status == "sending"
+                and item.locked_until is not None
+                and item.locked_until <= now
+            )
+        ]
+        return sorted(records, key=lambda item: item.scheduled_at)[:limit]
+
+    def claim_reminder(
+        self, *, reminder_id: str, now: datetime, lease_seconds: int = 300
+    ) -> ReminderRecord | None:
+        with self._notification_lock:
+            reminder = self._reminders_by_id.get(reminder_id)
+            if reminder is None or reminder.status in {
+                "sent", "skipped", "cancelled", "failed"
+            }:
+                return None
+            if reminder.status == "sending" and reminder.locked_until and reminder.locked_until > now:
+                return None
+            claimed = reminder.model_copy(
+                update={
+                    "status": "sending",
+                    "attempt_count": reminder.attempt_count + 1,
+                    "locked_until": now + timedelta(seconds=lease_seconds),
+                    "updated_at": now,
+                }
+            )
+            self._reminders_by_id[reminder_id] = claimed
+            return claimed
+
+    def update_reminder(self, record: ReminderRecord) -> ReminderRecord:
+        with self._notification_lock:
+            self._reminders_by_id[record.id] = record
+            return record
+
+    def cancel_trial_followups(
+        self, *, org_id: str, lead_id: str, except_key: str | None = None
+    ) -> None:
+        with self._notification_lock:
+            for reminder in list(self._reminders_by_id.values()):
+                if (
+                    reminder.organization_id == org_id
+                    and reminder.kind == "trial"
+                    and reminder.status == "pending"
+                    and reminder.trial_id
+                    and reminder.idempotency_key != except_key
+                ):
+                    trial = self._trials_by_id.get(reminder.trial_id)
+                    if trial and trial.lead_id == lead_id:
+                        self._reminders_by_id[reminder.id] = reminder.model_copy(
+                            update={
+                                "status": "cancelled",
+                                "updated_at": datetime.now(timezone.utc),
+                            }
+                        )
+
+    def save_email_delivery(self, record: EmailDeliveryRecord) -> EmailDeliveryRecord:
+        with self._notification_lock:
+            existing = next(
+                (
+                    item
+                    for item in self._email_deliveries_by_id.values()
+                    if item.organization_id == record.organization_id
+                    and item.idempotency_key == record.idempotency_key
+                ),
+                None,
+            )
+            if existing is not None:
+                return existing
+            self._email_deliveries_by_id[record.id] = record
+            return record
+
+    def get_email_delivery(
+        self, *, org_id: str, idempotency_key: str
+    ) -> EmailDeliveryRecord | None:
+        return next(
+            (
+                item
+                for item in self._email_deliveries_by_id.values()
+                if item.organization_id == org_id
+                and item.idempotency_key == idempotency_key
+            ),
+            None,
+        )
+
+    def update_email_delivery(self, record: EmailDeliveryRecord) -> EmailDeliveryRecord:
+        with self._notification_lock:
+            self._email_deliveries_by_id[record.id] = record
+            return record
+
+    def claim_email_delivery(
+        self, *, org_id: str, idempotency_key: str
+    ) -> EmailDeliveryRecord | None:
+        with self._notification_lock:
+            record = self.get_email_delivery(
+                org_id=org_id, idempotency_key=idempotency_key
+            )
+            if record is None or record.status not in {"pending", "failed"}:
+                return None
+            claimed = record.model_copy(
+                update={"status": "sending", "updated_at": datetime.now(timezone.utc)}
+            )
+            self._email_deliveries_by_id[claimed.id] = claimed
+            return claimed
 
     # --- Users & Organizations ---
 
@@ -896,6 +1101,7 @@ class InMemoryStore:
         # Persist atomically in memory and preserve original lead & history
         self._students_by_id[student.id] = student
         self._student_ids_by_lead_id[lead.id] = student.id
+        self.cancel_trial_followups(org_id=org_id, lead_id=lead.id)
 
         if lead.stage != "Enrolled":
             previous_stage = lead.stage
@@ -1068,16 +1274,16 @@ class InMemoryStore:
         self, *, batch_id: str, student_id: str, org_id: str
     ) -> BatchPublic:
         batch = self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
+        members = self._batch_student_ids.setdefault(batch_id, set())
+        if len(members) >= batch.capacity:
+            raise ConflictError("Batch capacity has been reached.")
         student = self._students_by_id.get(student_id)
         if student is None:
             raise NotFoundError("Student not found.")
         if student.organization_id != org_id:
             raise AuthorizationError("You do not have access to this student.")
-        members = self._batch_student_ids.setdefault(batch_id, set())
         if student_id in members:
             raise ConflictError("Student is already assigned to this batch.")
-        if len(members) >= batch.capacity:
-            raise ConflictError("Batch capacity has been reached.")
         members.add(student_id)
         self._students_by_id[student_id] = student.model_copy(
             update={
@@ -2013,12 +2219,29 @@ class InMemoryStore:
         to_date: date | None = None,
     ) -> list[Any]:
         result = []
+        organization = self._orgs_by_id.get(org_id)
+        organization_timezone = timezone.utc
+        if organization is not None:
+            try:
+                configured_timezone = ZoneInfo(organization.settings.timezone)
+                if str(configured_timezone) == "UTC":
+                    organization_timezone = datetime.now().astimezone().tzinfo or timezone.utc
+                else:
+                    organization_timezone = configured_timezone
+            except Exception:
+                organization_timezone = timezone.utc
         for record in records.values():
             if record.organization_id != org_id:
                 continue
             value = getattr(record, date_field) if date_field else None
             if value is not None:
-                record_date = value.date() if isinstance(value, datetime) else value
+                if isinstance(value, datetime):
+                    if value.tzinfo is not None:
+                        record_date = value.astimezone(organization_timezone).date()
+                    else:
+                        record_date = value.date()
+                else:
+                    record_date = value
                 if from_date and record_date < from_date:
                     continue
                 if to_date and record_date > to_date:

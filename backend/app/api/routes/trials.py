@@ -11,6 +11,7 @@ from app.schemas.trial import (
     TrialStatus,
     TrialUpdateRequest,
 )
+from app.services.reminder_service import schedule_trial_followup
 
 router = APIRouter(prefix="/trials", tags=["trials"])
 
@@ -62,12 +63,16 @@ async def update_trial(
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> TrialPublic:
     """Update, reschedule, or change status of a trial class."""
-    return store.update_trial(
+    existing = store.get_trial_for_org(trial_id=trial_id, org_id=current_org.id)
+    updated = store.update_trial(
         trial_id=trial_id,
         org_id=current_org.id,
         user=current_user,
         payload=payload,
     )
+    if updated.status == "Cancelled" and existing.status != "Cancelled":
+        store.cancel_trial_followups(org_id=current_org.id, lead_id=updated.lead_id)
+    return updated
 
 
 @router.post("/{trial_id}/outcome", response_model=TrialPublic)
@@ -78,9 +83,20 @@ async def record_trial_outcome(
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> TrialPublic:
     """Record attendance, tutor/parent feedback, outcome, and follow-up date."""
-    return store.record_trial_outcome(
+    updated = store.record_trial_outcome(
         trial_id=trial_id,
         org_id=current_org.id,
         user=current_user,
         payload=payload,
     )
+    if updated.outcome == "enrolled":
+        store.cancel_trial_followups(org_id=current_org.id, lead_id=updated.lead_id)
+    elif updated.follow_up_date is None:
+        store.cancel_trial_followups(org_id=current_org.id, lead_id=updated.lead_id)
+    else:
+        schedule_trial_followup(
+            trial_id=trial_id,
+            org_id=current_org.id,
+            user_id=current_user.id,
+        )
+    return updated

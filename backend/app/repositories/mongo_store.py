@@ -7,6 +7,7 @@ from typing import Any, Generic, TypeVar
 from pymongo import MongoClient
 from pymongo.collection import Collection
 from pymongo.errors import DuplicateKeyError
+from pymongo import ReturnDocument
 
 from app.core.exceptions import ConflictError
 from app.repositories.store import InMemoryStore
@@ -20,6 +21,7 @@ from app.schemas.contact import ContactRecord
 from app.schemas.fee import FeeRecord, PaymentRecord
 from app.schemas.lead import LeadRecord, LeadSource
 from app.schemas.organization import OrganizationRecord
+from app.schemas.notifications import EmailDeliveryRecord, NotificationRecord, ReminderRecord
 from app.schemas.student import StudentRecord
 from app.schemas.trial import TrialRecord
 
@@ -309,6 +311,14 @@ class MongoStore(InMemoryStore):
         )
         self._fees_by_id = MongoRecordMap(database["fees"], FeeRecord)
         self._payments_by_id = MongoRecordMap(database["payments"], PaymentRecord)
+        self._notifications_by_id = MongoRecordMap(
+            database["notifications"], NotificationRecord
+        )
+        self._reminders_by_id = MongoRecordMap(database["reminders"], ReminderRecord)
+        self._email_deliveries_by_id = MongoRecordMap(
+            database["email_deliveries"], EmailDeliveryRecord
+        )
+        self._notification_lock = threading.RLock()
         self._ai_scores_by_id = MongoRecordMap(
             database["ai_lead_scores"], LeadScoreRecord
         )
@@ -333,6 +343,9 @@ class MongoStore(InMemoryStore):
             "test_results",
             "fees",
             "payments",
+            "notifications",
+            "reminders",
+            "email_deliveries",
             "ai_lead_scores",
             "ai_email_drafts",
             "ai_retention_insights",
@@ -382,6 +395,26 @@ class MongoStore(InMemoryStore):
         database["payments"].create_index("receipt_number", unique=True)
         database["payments"].create_index(
             [("organization_id", 1), ("fee_id", 1), ("record_type", 1)]
+        )
+        database["notifications"].create_index(
+            [("organization_id", 1), ("user_id", 1), ("created_at", -1)]
+        )
+        database["notifications"].create_index(
+            [("organization_id", 1), ("user_id", 1), ("is_read", 1)]
+        )
+        database["notifications"].create_index(
+            [("organization_id", 1), ("user_id", 1), ("dedupe_key", 1)],
+            unique=True,
+            partialFilterExpression={"dedupe_key": {"$type": "string"}},
+        )
+        database["reminders"].create_index(
+            [("organization_id", 1), ("idempotency_key", 1)], unique=True
+        )
+        database["reminders"].create_index(
+            [("status", 1), ("scheduled_at", 1), ("locked_until", 1)]
+        )
+        database["email_deliveries"].create_index(
+            [("organization_id", 1), ("idempotency_key", 1)], unique=True
         )
         database["payments"].create_index(
             [("organization_id", 1), ("fee_id", 1), ("payment_date", 1)]
@@ -821,5 +854,256 @@ class MongoStore(InMemoryStore):
                     )
         except DuplicateKeyError as exc:
             if payment.idempotency_key:
-                raise ConflictError("This payment request has already been recorded.") from exc
-            raise ConflictError("A payment receipt with this number already exists.") from exc
+                raise ConflictError(
+                    "This payment request has already been recorded."
+                ) from exc
+            raise ConflictError(
+                "A payment receipt with this number already exists."
+            ) from exc
+
+    def list_notifications(
+        self, *, org_id: str, user_id: str, unread_only: bool = False
+    ) -> list[NotificationRecord]:
+        query: dict[str, Any] = {"organization_id": org_id, "user_id": user_id}
+        if unread_only:
+            query["is_read"] = False
+        results = []
+        for document in self._notifications_by_id.collection.find(query).sort(
+            "created_at", -1
+        ):
+            document["id"] = document.pop("_id")
+            results.append(NotificationRecord.model_validate(document))
+        return results
+
+    def create_notification(self, record: NotificationRecord) -> NotificationRecord:
+        document = _bson_value(record.model_dump(mode="python"))
+        document.pop("id", None)
+        if record.dedupe_key:
+            self._notifications_by_id.collection.update_one(
+                {
+                    "organization_id": record.organization_id,
+                    "user_id": record.user_id,
+                    "dedupe_key": record.dedupe_key,
+                },
+                {"$setOnInsert": {"_id": record.id, **document}},
+                upsert=True,
+            )
+            saved = self._notifications_by_id.collection.find_one(
+                {
+                    "organization_id": record.organization_id,
+                    "user_id": record.user_id,
+                    "dedupe_key": record.dedupe_key,
+                }
+            )
+        else:
+            self._notifications_by_id.collection.insert_one(
+                {"_id": record.id, **document}
+            )
+            saved = {"_id": record.id, **document}
+        if saved is None:
+            raise RuntimeError("Notification was not persisted.")
+        saved["id"] = saved.pop("_id")
+        return NotificationRecord.model_validate(saved)
+
+    def unread_notification_count(self, *, org_id: str, user_id: str) -> int:
+        return self._notifications_by_id.collection.count_documents(
+            {"organization_id": org_id, "user_id": user_id, "is_read": False}
+        )
+
+    def mark_notification_read(
+        self, *, notification_id: str, org_id: str, user_id: str
+    ) -> NotificationRecord:
+        now = datetime.now(timezone.utc)
+        document = self._notifications_by_id.collection.find_one_and_update(
+            {
+                        "_id": notification_id,
+                        "organization_id": org_id,
+                        "user_id": user_id,
+            },
+            {"$set": {"is_read": True, "read_at": now}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if document is None:
+            from app.core.exceptions import NotFoundError
+
+            raise NotFoundError("Notification not found.")
+        document["id"] = document.pop("_id")
+        return NotificationRecord.model_validate(document)
+
+    def save_reminder(self, record: ReminderRecord) -> ReminderRecord:
+        document = _bson_value(record.model_dump(mode="python"))
+        document.pop("id", None)
+        self._reminders_by_id.collection.update_one(
+            {
+                        "organization_id": record.organization_id,
+                        "idempotency_key": record.idempotency_key,
+            },
+            {"$setOnInsert": {"_id": record.id, **document}},
+            upsert=True,
+        )
+        saved = self._reminders_by_id.collection.find_one(
+            {
+                        "organization_id": record.organization_id,
+                        "idempotency_key": record.idempotency_key,
+            }
+        )
+        if saved is None:
+            raise RuntimeError("Reminder was not persisted.")
+        saved["id"] = saved.pop("_id")
+        return ReminderRecord.model_validate(saved)
+
+    def get_reminder(self, reminder_id: str) -> ReminderRecord | None:
+        try:
+            return self._reminders_by_id[reminder_id]
+        except KeyError:
+            return None
+
+    def list_reminders(self, *, org_id: str, user_id: str) -> list[ReminderRecord]:
+        records = []
+        for document in self._reminders_by_id.collection.find(
+            {"organization_id": org_id, "user_id": user_id}
+        ).sort("scheduled_at", -1):
+            document["id"] = document.pop("_id")
+            records.append(ReminderRecord.model_validate(document))
+        return records
+
+    def list_pending_reminders(
+        self, *, now: datetime, limit: int = 500
+    ) -> list[ReminderRecord]:
+        query = {
+            "$or": [
+                {"status": "pending", "scheduled_at": {"$lte": now}},
+                {
+                    "status": "sending",
+                    "locked_until": {"$lte": now},
+                },
+            ]
+        }
+        results = []
+        for document in self._reminders_by_id.collection.find(query).sort(
+            "scheduled_at", 1
+        ).limit(limit):
+            document["id"] = document.pop("_id")
+            results.append(ReminderRecord.model_validate(document))
+        return results
+
+    def claim_reminder(
+        self, *, reminder_id: str, now: datetime, lease_seconds: int = 300
+    ) -> ReminderRecord | None:
+        document = self._reminders_by_id.collection.find_one_and_update(
+            {
+                        "_id": reminder_id,
+                        "$or": [
+                            {"status": "pending"},
+                            {
+                                "status": "sending",
+                                "$or": [
+                                    {"locked_until": {"$lte": now}},
+                                    {"locked_until": None},
+                                ],
+                            },
+                        ],
+            },
+            {
+                        "$set": {
+                            "status": "sending",
+                            "locked_until": now + timedelta(seconds=lease_seconds),
+                            "updated_at": now,
+                        },
+                        "$inc": {"attempt_count": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if document is None:
+            return None
+        document["id"] = document.pop("_id")
+        return ReminderRecord.model_validate(document)
+
+    def update_reminder(self, record: ReminderRecord) -> ReminderRecord:
+        self._reminders_by_id[record.id] = record
+        return record
+
+    def cancel_trial_followups(
+        self, *, org_id: str, lead_id: str, except_key: str | None = None
+    ) -> None:
+        trial_ids = self._trials_by_id.collection.distinct(
+            "_id", {"organization_id": org_id, "lead_id": lead_id}
+        )
+        self._reminders_by_id.collection.update_many(
+            {
+                        "organization_id": org_id,
+                        "kind": "trial",
+                        "trial_id": {"$in": trial_ids},
+                        "status": "pending",
+                        **(
+                            {"idempotency_key": {"$ne": except_key}}
+                            if except_key is not None
+                            else {}
+                        ),
+            },
+            {
+                        "$set": {
+                            "status": "cancelled",
+                            "updated_at": datetime.now(timezone.utc),
+                        }
+            },
+        )
+
+    def save_email_delivery(self, record: EmailDeliveryRecord) -> EmailDeliveryRecord:
+        document = _bson_value(record.model_dump(mode="python"))
+        document.pop("id", None)
+        self._email_deliveries_by_id.collection.update_one(
+            {
+                        "organization_id": record.organization_id,
+                        "idempotency_key": record.idempotency_key,
+            },
+            {"$setOnInsert": {"_id": record.id, **document}},
+            upsert=True,
+        )
+        saved = self._email_deliveries_by_id.collection.find_one(
+            {
+                        "organization_id": record.organization_id,
+                        "idempotency_key": record.idempotency_key,
+            }
+        )
+        if saved is None:
+            raise RuntimeError("Email delivery record was not persisted.")
+        saved["id"] = saved.pop("_id")
+        return EmailDeliveryRecord.model_validate(saved)
+
+    def update_email_delivery(self, record: EmailDeliveryRecord) -> EmailDeliveryRecord:
+        self._email_deliveries_by_id[record.id] = record
+        return record
+
+    def get_email_delivery(
+        self, *, org_id: str, idempotency_key: str
+    ) -> EmailDeliveryRecord | None:
+        document = self._email_deliveries_by_id.collection.find_one(
+            {"organization_id": org_id, "idempotency_key": idempotency_key}
+        )
+        if document is None:
+            return None
+        document["id"] = document.pop("_id")
+        return EmailDeliveryRecord.model_validate(document)
+
+    def claim_email_delivery(
+        self, *, org_id: str, idempotency_key: str
+    ) -> EmailDeliveryRecord | None:
+        document = self._email_deliveries_by_id.collection.find_one_and_update(
+            {
+                "organization_id": org_id,
+                "idempotency_key": idempotency_key,
+                "status": {"$in": ["pending", "failed"]},
+            },
+            {
+                "$set": {
+                    "status": "sending",
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if document is None:
+            return None
+        document["id"] = document.pop("_id")
+        return EmailDeliveryRecord.model_validate(document)

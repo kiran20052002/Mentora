@@ -1,5 +1,8 @@
 from email.message import EmailMessage
+from dataclasses import dataclass
+import hashlib
 import smtplib
+from email.utils import make_msgid
 
 from app.core.config import get_settings
 
@@ -10,18 +13,51 @@ class EmailDeliveryError(Exception):
         self.code = code
 
 
-class EmailService:
-    """SMTP adapter for human-approved CRM email drafts."""
+@dataclass(frozen=True)
+class EmailSendResult:
+    provider: str
+    message_id: str | None
 
-    def send(self, *, recipient: str, subject: str, body: str) -> None:
+
+class EmailService:
+    """SMTP adapter for CRM email delivery."""
+
+    def send(
+        self,
+        *,
+        recipient: str,
+        subject: str,
+        body: str,
+        idempotency_key: str | None = None,
+    ) -> EmailSendResult:
+        return self._send_smtp(
+            recipient=recipient,
+            subject=subject,
+            body=body,
+            idempotency_key=idempotency_key,
+        )
+
+    def _send_smtp(
+        self,
+        *,
+        recipient: str,
+        subject: str,
+        body: str,
+        idempotency_key: str | None,
+    ) -> EmailSendResult:
         settings = get_settings()
-        if not settings.smtp_host or not settings.smtp_sender_email:
+        sender = settings.smtp_sender_email
+        if not settings.smtp_host or not sender:
             raise EmailDeliveryError("email_not_configured")
 
         message = EmailMessage()
-        message["From"] = settings.smtp_sender_email
+        message["From"] = sender
         message["To"] = recipient
         message["Subject"] = subject
+        digest = hashlib.sha256(
+            (idempotency_key or make_msgid()).encode()
+        ).hexdigest()[:32]
+        message["Message-ID"] = f"<{digest}@mentora.local>"
         message.set_content(body)
 
         try:
@@ -45,6 +81,10 @@ class EmailService:
                 refused = client.send_message(message)
                 if refused:
                     raise EmailDeliveryError("email_recipient_rejected")
+                return EmailSendResult(
+                    provider="smtp",
+                    message_id=message.get("Message-ID"),
+                )
         except EmailDeliveryError:
             raise
         except (OSError, smtplib.SMTPException):

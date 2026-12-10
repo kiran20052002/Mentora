@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { AIEmailDraft } from '../components/AIEmailDraft'
+import { AIFormattedText } from '../components/AIFormattedText'
 import { ActivityTimeline } from '../components/ActivityTimeline'
 import { StageBadge } from '../components/StageBadge'
 import { useAuth } from '../context/AuthContext'
@@ -336,7 +337,10 @@ export function LeadDetailPage() {
                 </p>
                 <p className="text-xs text-slate-600">Status: {leadScore.state}</p>
                 {leadScore.explanation ? (
-                  <p className="text-sm text-slate-700">{leadScore.explanation}</p>
+                  <AIFormattedText
+                    text={leadScore.explanation}
+                    className="text-sm"
+                  />
                 ) : null}
                 <details className="text-xs text-slate-600">
                   <summary className="cursor-pointer font-medium">Scoring factors</summary>

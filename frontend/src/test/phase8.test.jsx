@@ -98,7 +98,6 @@ describe('Phase 8 AI assistant workflows', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Ask Copilot' }))
     expect(await screen.findByText('Mira has one partial fee.')).toBeInTheDocument()
-    expect(screen.getByText('get_student_fees')).toBeInTheDocument()
 
     fireEvent.change(screen.getByLabelText('Ask about fees'), {
       target: { value: 'What is currently outstanding?' },

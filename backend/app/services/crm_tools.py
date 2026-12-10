@@ -33,6 +33,13 @@ class AttendanceArgs(StudentIdArgs):
     days: int = Field(default=30, ge=7, le=90)
 
 
+class AttendanceSearchArgs(BaseModel):
+    threshold: float = Field(default=75, ge=0, le=100)
+    comparison: Literal["above", "at_or_above", "below", "at_or_below"] = "above"
+    days: int = Field(default=30, ge=7, le=90)
+    limit: int = Field(default=20, ge=1, le=100)
+
+
 class CRMToolFactory:
     """Create read-only tools whose data access is pinned to one authenticated org."""
 
@@ -179,6 +186,68 @@ class CRMToolFactory:
                 total=len(entries),
             )
 
+        @tool("search_students_by_attendance", args_schema=AttendanceSearchArgs)
+        def search_students_by_attendance(
+            threshold: float = 75,
+            comparison: Literal["above", "at_or_above", "below", "at_or_below"] = "above",
+            days: int = 30,
+            limit: int = 20,
+        ) -> str:
+            """List students whose attendance percentage matches a threshold over the recent period."""
+            to_date = datetime.now(timezone.utc).date()
+            from_date = to_date - timedelta(days=days - 1)
+            results: list[dict[str, object]] = []
+
+            for student in store.list_students(org_id=org_id):
+                summary = store.attendance_summary(
+                    org_id=org_id,
+                    student_id=student.id,
+                    from_date=from_date,
+                    to_date=to_date,
+                )
+                if summary.marked_entries == 0:
+                    continue
+
+                percentage = summary.attendance_percentage
+                matches = {
+                    "above": percentage > threshold,
+                    "at_or_above": percentage >= threshold,
+                    "below": percentage < threshold,
+                    "at_or_below": percentage <= threshold,
+                }[comparison]
+                if matches:
+                    results.append(
+                        {
+                            "student_id": student.id,
+                            "student_name": student.student_name,
+                            "grade": student.grade,
+                            "attendance_percentage": percentage,
+                            "marked_entries": summary.marked_entries,
+                            "present_count": summary.present_count,
+                            "late_count": summary.late_count,
+                            "absent_count": summary.absent_count,
+                        }
+                    )
+
+            results.sort(
+                key=lambda record: (
+                    -float(record["attendance_percentage"]),
+                    str(record["student_name"]),
+                )
+            )
+            records = results[:limit]
+            return _tool_result(
+                filters={
+                    "threshold": threshold,
+                    "comparison": comparison,
+                    "from_date": from_date.isoformat(),
+                    "to_date": to_date.isoformat(),
+                    "limit": limit,
+                },
+                records=records,
+                total=len(results),
+            )
+
         @tool("get_student_performance", args_schema=StudentIdArgs)
         def get_student_performance(student_id: str) -> str:
             """Read a student's test marks and dated performance trend."""
@@ -221,6 +290,7 @@ class CRMToolFactory:
             search_trials,
             get_student_fees,
             get_student_attendance,
+            search_students_by_attendance,
             get_student_performance,
             get_organization_fee_summary,
         ]

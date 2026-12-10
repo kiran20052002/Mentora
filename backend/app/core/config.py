@@ -38,10 +38,18 @@ class Settings(BaseSettings):
     smtp_sender_email: str | None = None
     smtp_use_tls: bool = True
     smtp_timeout_seconds: float = 15
+    redis_host: str | None = None
+    redis_port: int | None = Field(default=None, gt=0, le=65535)
+    redis_username: str = "default"
+    redis_password: SecretStr | None = None
+    redis_tls: bool = True
+    celery_result_backend: str | None = None
+    reminder_recovery_interval_seconds: int = 60
 
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
+        env_ignore_empty=True,
         extra="ignore",
     )
 

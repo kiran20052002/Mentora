@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { AIEmailDraft } from '../components/AIEmailDraft'
+import { AIFormattedText } from '../components/AIFormattedText'
 import { useAuth } from '../context/AuthContext'
 import { apiRequest } from '../lib/api'
 
@@ -212,37 +213,8 @@ export function AIAssistantPage() {
           </button>
         </form>
         {copilotResult ? (
-          <div className="space-y-3">
-            <p className="whitespace-pre-wrap text-sm text-slate-800">{copilotResult.answer}</p>
-            {Object.keys(copilotResult.filters || {}).length ? (
-              <p className="text-xs text-slate-500">
-                Filters and tools: {JSON.stringify(copilotResult.filters)}
-              </p>
-            ) : null}
-            {copilotResult.supporting_records?.length ? (
-              <div className="overflow-x-auto rounded-lg border border-slate-200">
-                <table className="min-w-full text-left text-xs">
-                  <thead className="bg-slate-50 text-slate-500">
-                    <tr>
-                      {Object.keys(copilotResult.supporting_records[0]).map((key) => (
-                        <th key={key} className="px-3 py-2 font-semibold">{key}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {copilotResult.supporting_records.map((record, index) => (
-                      <tr key={`${record.id || record.fee_id || index}-${index}`} className="border-t border-slate-100">
-                        {Object.entries(record).map(([key, value]) => (
-                          <td key={key} className="max-w-56 px-3 py-2 text-slate-700">
-                            {String(value ?? '—')}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : null}
+          <div>
+            <AIFormattedText text={copilotResult.answer} className="text-sm" />
           </div>
         ) : null}
       </section>
@@ -291,7 +263,7 @@ export function AIAssistantPage() {
         </form>
         {feeAnswer ? (
           <div className="rounded-lg bg-slate-50 p-4 space-y-2">
-            <p className="whitespace-pre-wrap text-sm text-slate-800">{feeAnswer.answer}</p>
+            <AIFormattedText text={feeAnswer.answer} className="text-sm" />
             <ul className="space-y-1">
               {feeAnswer.supporting_records.map((record) => (
                 <li key={record.fee_id} className="text-xs text-slate-600">

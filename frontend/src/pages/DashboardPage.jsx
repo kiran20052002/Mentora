@@ -57,6 +57,14 @@ export function DashboardPage() {
     }
   }, [appliedFilters, token])
 
+  useEffect(() => {
+    const refreshDashboard = () =>
+      setAppliedFilters((current) => ({ ...current }))
+    window.addEventListener('mentora:dashboard-updated', refreshDashboard)
+    return () =>
+      window.removeEventListener('mentora:dashboard-updated', refreshDashboard)
+  }, [])
+
   const updateFilter = (key, value) =>
     setFilters((current) => ({ ...current, [key]: value }))
   const money = (value) => `${currency} ${Number(value || 0).toFixed(2)}`

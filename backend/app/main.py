@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+import socketio
 
 from app.api.routes.auth import router as auth_router
 from app.api.routes.analytics import router as analytics_router
@@ -12,10 +13,13 @@ from app.api.routes.health import router as health_router
 from app.api.routes.fees import router as fees_router
 from app.api.routes.leads import router as leads_router
 from app.api.routes.organizations import router as organizations_router
+from app.api.routes.notifications import router as notifications_router
+from app.api.routes.reminders import router as reminders_router
 from app.api.routes.students import router as students_router
 from app.api.routes.trials import router as trials_router
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
+from app.services.realtime import socket_server
 
 
 def create_app() -> FastAPI:
@@ -50,8 +54,11 @@ def create_app() -> FastAPI:
     app.include_router(fees_router)
     app.include_router(analytics_router)
     app.include_router(ai_router)
+    app.include_router(notifications_router)
+    app.include_router(reminders_router)
 
     return app
 
 
-app = create_app()
+api_app = create_app()
+app = socketio.ASGIApp(socket_server, other_asgi_app=api_app)

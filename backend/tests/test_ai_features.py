@@ -464,6 +464,91 @@ def test_copilot_uses_scoped_read_only_tools_and_returns_evidence(
     else:
         raise AssertionError("CRM tool returned another organization's student fees.")
 
+    own_student = _create_student(client, headers, "Attendance Learner")
+    batch = client.post(
+        "/batches",
+        headers=headers,
+        json={
+            "name": "Attendance Batch",
+            "subject": "Mathematics",
+            "grade": "Grade 8",
+            "schedule": "Weekdays 9 AM",
+            "capacity": 20,
+            "assigned_tutor": "Tutor One",
+        },
+    )
+    assert batch.status_code == 201
+    batch_id = batch.json()["id"]
+    assert client.post(
+        f"/batches/{batch_id}/students",
+        headers=headers,
+        json={"student_id": own_student["id"]},
+    ).status_code == 200
+
+    today = date.today()
+    for offset in range(4):
+        session = client.post(
+            "/attendance/sessions",
+            headers=headers,
+            json={
+                "batch_id": batch_id,
+                "session_date": (today - timedelta(days=offset)).isoformat(),
+            },
+        )
+        assert session.status_code == 201
+        assert client.post(
+            f"/attendance/sessions/{session.json()['id']}/records",
+            headers=headers,
+            json={"student_id": own_student["id"], "status": "Present"},
+        ).status_code == 201
+
+    attendance_tool = next(
+        item
+        for item in CRMToolFactory(store=store, org_id=lead["organization_id"]).create_tools()
+        if item.name == "search_students_by_attendance"
+    )
+    attendance_result = attendance_tool.invoke(
+        {"threshold": 75, "comparison": "above", "days": 30, "limit": 20}
+    )
+    assert "Attendance Learner" in attendance_result
+    assert '"attendance_percentage": 100.0' in attendance_result
+
+    attendance_provider = FakeLLMProvider(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_students_by_attendance",
+                        "args": {
+                            "threshold": 75,
+                            "comparison": "above",
+                            "days": 30,
+                            "limit": 20,
+                        },
+                        "id": "call-attendance",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(
+                content="Result: Students are available.\nSupported filter: internal details."
+            ),
+        ]
+    )
+    monkeypatch.setattr(ai_service, "_provider", attendance_provider)
+    attendance_response = client.post(
+        "/ai/copilot",
+        headers=headers,
+        json={"query": "Which students have attendance above 75 percent?"},
+    )
+    assert attendance_response.status_code == 200
+    attendance_answer = attendance_response.json()["answer"]
+    assert "Students with attendance above 75%:" in attendance_answer
+    assert "Attendance Learner (100%)" in attendance_answer
+    assert "Result:" not in attendance_answer
+    assert "Supported filter" not in attendance_answer
+
 
 def test_copilot_rejects_write_request_and_ai_usage_is_limited_and_sanitized(
     client: TestClient,

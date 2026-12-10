@@ -1,11 +1,15 @@
-from datetime import date
+from datetime import date, datetime, timezone
 from html import escape
+from functools import partial
+import uuid
 
 from fastapi import APIRouter, Depends, Query, Response, status
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import get_current_organization, get_current_user
-from app.core.exceptions import BadRequestError
+from app.core.exceptions import BadRequestError, ServiceUnavailableError
 from app.repositories.store import store
+from app.schemas.notifications import EmailDeliveryRecord
 from app.schemas.auth import UserRecord
 from app.schemas.fee import (
     FeeCreateRequest,
@@ -19,6 +23,9 @@ from app.schemas.fee import (
     PaymentStatus,
 )
 from app.schemas.organization import OrganizationRecord
+from app.services.email_service import EmailDeliveryError, EmailService
+from app.services.email_templates import payment_receipt as render_payment_receipt_email
+from app.services.notifications import create_user_notification
 
 router = APIRouter(tags=["fees"])
 fees_router = APIRouter(prefix="/fees", tags=["fees"])
@@ -159,6 +166,112 @@ h1{{color:#4338ca}}.row{{display:flex;justify-content:space-between;border-botto
             "Content-Disposition": f'attachment; filename="receipt-{payment.receipt_number}.html"'
         },
     )
+
+
+@payments_router.post(
+    "/{payment_id}/receipt/email",
+    response_model=EmailDeliveryRecord,
+)
+async def email_payment_receipt(
+    payment_id: str,
+    current_user: UserRecord = Depends(get_current_user),
+    current_org: OrganizationRecord = Depends(get_current_organization),
+) -> EmailDeliveryRecord:
+    payment, _ = store.get_payment_receipt(
+        payment_id=payment_id, org_id=current_org.id
+    )
+    student = store.get_student_public_for_org(
+        student_id=payment.student_id, org_id=current_org.id
+    )
+    contact = store.get_contact_for_org(
+        contact_id=student.contact_id, org_id=current_org.id
+    )
+    if not contact.email:
+        raise BadRequestError("The student's contact must have an email address.")
+
+    idempotency_key = f"receipt:{payment.id}"
+    existing = store.get_email_delivery(
+        org_id=current_org.id,
+        idempotency_key=idempotency_key,
+    )
+    if existing and existing.status == "sent":
+        return existing
+
+    now = datetime.now(timezone.utc)
+    delivery = store.save_email_delivery(
+        EmailDeliveryRecord(
+            id=str(uuid.uuid4()),
+            organization_id=current_org.id,
+            user_id=current_user.id,
+            recipient=contact.email,
+            template="payment_receipt",
+            idempotency_key=idempotency_key,
+            provider="smtp",
+            status="pending",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    delivery = store.claim_email_delivery(
+        org_id=current_org.id,
+        idempotency_key=idempotency_key,
+    )
+    if delivery is None:
+        existing = store.get_email_delivery(
+            org_id=current_org.id,
+            idempotency_key=idempotency_key,
+        )
+        if existing is None:
+            raise ServiceUnavailableError("Receipt email delivery could not be claimed.")
+        return existing
+    subject, body = render_payment_receipt_email(
+        student_name=payment.student_name,
+        fee_title=payment.fee_title,
+        receipt_number=payment.receipt_number,
+        amount=payment.amount,
+        currency=current_org.settings.currency,
+    )
+    try:
+        result = await run_in_threadpool(
+            partial(
+                EmailService().send,
+                recipient=contact.email,
+                subject=subject,
+                body=body,
+                idempotency_key=idempotency_key,
+            )
+        )
+    except EmailDeliveryError as exc:
+        failed = delivery.model_copy(
+            update={
+                "status": "failed",
+                "error_code": exc.code,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        )
+        store.update_email_delivery(failed)
+        raise ServiceUnavailableError("Receipt email could not be delivered.") from exc
+
+    sent = delivery.model_copy(
+        update={
+            "provider": result.provider,
+            "provider_message_id": result.message_id,
+            "status": "sent",
+            "error_code": None,
+            "updated_at": datetime.now(timezone.utc),
+        }
+    )
+    store.update_email_delivery(sent)
+    create_user_notification(
+        org_id=current_org.id,
+        user_id=current_user.id,
+        notification_type="payment_receipt",
+        title="Payment receipt emailed",
+        message=f"Receipt {payment.receipt_number} was emailed to the contact.",
+        link="/fees",
+        dedupe_key=f"receipt:{payment.id}:sent",
+    )
+    return sent
 
 
 router.include_router(fees_router)
