@@ -2,7 +2,7 @@
 
 **An AI-powered CRM for tutors and coaching institutes.**
 
-Mentora keeps the whole student journey in one place: from the first parent inquiry, through trial classes and admission, to attendance, test results, fees, and parent communication. A built-in AI agent, the **Mentora Agent**, answers questions about your institute's data in plain language and drafts follow-up emails for you to review.
+Mentora keeps the whole student journey in one place: from the first parent inquiry, through trial classes and admission, to attendance, test results, fees, and parent communication. Built-in AI scores leads and drafts follow-up emails for you to review, and the **Mentora Agent** answers questions about your institute's data in plain language.
 
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
@@ -13,7 +13,8 @@ Mentora keeps the whole student journey in one place: from the first parent inqu
 
 ## Table of Contents
 
-- [Why Mentora](#why-mentora)
+- [Problem Statement](#problem-statement)
+- [Solution](#solution)
 - [Features](#features)
 - [Mentora Agent](#mentora-agent)
 - [Tech Stack](#tech-stack)
@@ -26,11 +27,13 @@ Mentora keeps the whole student journey in one place: from the first parent inqu
 - [Troubleshooting](#troubleshooting)
 - [Contributing](#contributing)
 
-## Why Mentora
+## Problem Statement
 
-Coaching institutes usually track inquiries in one place, attendance in another, fees in a spreadsheet, and parent messages on their phones. Students slip through the gaps: a lead nobody followed up with, a fee nobody chased, a student whose attendance quietly dropped.
+Coaching institutes often struggle to manage student inquiries, admissions, attendance, academic progress, fee payments, and parent communication across different tools. This makes everyday operations time-consuming and makes it difficult to keep track of each student's journey.
 
-Mentora puts all of it in one system and adds an assistant that can tell you what needs attention, such as which leads to follow up with this week, who has outstanding fees, or whose attendance is below 75%.
+## Solution
+
+Mentora brings all these activities together in one easy-to-use platform. Its AI scores leads and drafts follow-up emails. The **Mentora Agent**, answers questions about the institute's data and sends fee and trial reminder emails to parents, and alerts staff about students with low attendance.
 
 ## Features
 
@@ -265,7 +268,7 @@ A typical first run:
 6. **Attendance and Academics:** mark sessions and enter test marks.
 7. **Fees:** create a fee, record payments, and print or email receipts.
 8. **Dashboard and Reports:** review KPIs and export CSVs.
-9. **Mentora Agent:** ask questions, draft follow-ups, or run reminders and alerts.
+9. **AI tools:** score a lead and draft a follow-up email from the lead's page; ask the Mentora Agent questions or have it run reminders and alerts.
 10. **Notifications:** review alerts, weekly summaries, and reminder results.
 
 ## Project Structure
