@@ -209,11 +209,6 @@ The Mentora Agent is read-only. It searches and analyzes CRM data but does not c
 The backend template is [`backend/.env.example`](./backend/.env.example). Configure MongoDB, Redis, SMTP, JWT, CORS, and AI values before starting the application.
 
 ```env
-APP_NAME=Mentora API
-APP_ENV=development
-DEBUG=true
-HOST=127.0.0.1
-PORT=8000
 CORS_ORIGINS=http://localhost:5173
 
 JWT_SECRET_KEY=replace-with-a-long-random-secret
@@ -242,7 +237,6 @@ REDIS_PORT=6379
 REDIS_USERNAME=default
 REDIS_PASSWORD=your-redis-password
 REDIS_TLS=true
-CELERY_RESULT_BACKEND=
 REMINDER_RECOVERY_INTERVAL_SECONDS=60
 ```
 
