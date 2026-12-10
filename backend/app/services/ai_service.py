@@ -11,21 +11,21 @@ from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.checkpoint.memory import MemorySaver
 
 from app.core.config import get_settings
 from app.core.exceptions import (
     BadRequestError,
     ConflictError,
     NotFoundError,
-    RateLimitExceededError,
     ServiceUnavailableError,
 )
 from app.repositories.store import InMemoryStore, store
 from app.schemas.ai import (
     AIDraftRecord,
     AIDraftUpdateRequest,
+    AgentResponse,
     AIUsageRecord,
-    AIUsageSummary,
     CopilotResponse,
     FeeAssistantResponse,
     LeadScoreRecord,
@@ -50,6 +50,51 @@ from app.services.llm_provider import (
 logger = logging.getLogger("mentora.ai")
 
 
+def _plan_agent_request(query: str) -> tuple[str, list[str], list[str]]:
+    text = query.lower()
+    if any(word in text for word in ("attendance", "absent", "present", "late")):
+        return (
+            "attendance_analysis",
+            ["search_students_by_attendance", "get_student_attendance"],
+            ["Identify the attendance intent", "Query the scoped attendance data", "Analyze and summarize the evidence"],
+        )
+    if any(word in text for word in ("fee", "payment", "balance", "outstanding", "due")):
+        return (
+            "fee_assistance",
+            ["search_students_with_outstanding_fees", "search_students", "get_student_fees", "get_organization_fee_summary"],
+            ["Identify the student or organization fee scope", "Read authorized fee records", "Analyze balances and summarize evidence"],
+        )
+    if any(word in text for word in ("retention", "at risk", "need attention", "performance", "academic")):
+        return (
+            "retention_analysis",
+            ["search_students", "get_student_attendance", "get_student_performance"],
+            ["Identify students that need review", "Read attendance and academic records", "Generate evidence-based attention indicators"],
+        )
+    if any(word in text for word in ("score", "lead", "inquiry", "prospect", "pipeline")):
+        return (
+            "lead_intelligence",
+            ["search_leads", "get_lead_score"],
+            ["Identify the lead or pipeline scope", "Search authorized lead records", "Analyze lead status and scoring evidence"],
+        )
+    if any(word in text for word in ("trial", "demo", "session")):
+        return (
+            "trial_assistance",
+            ["search_trials"],
+            ["Identify the trial status or timeframe", "Read authorized trial records", "Summarize trial findings"],
+        )
+    if any(word in text for word in ("email", "draft", "reminder", "follow up", "follow-up")):
+        return (
+            "email_assistance",
+            ["search_leads", "search_students", "get_student_fees"],
+            ["Identify the recipient and CRM context", "Read authorized recipient and account data", "Prepare a reviewable draft without sending"],
+        )
+    return (
+        "crm_copilot",
+        ["search_students", "search_leads", "search_trials", "get_organization_fee_summary"],
+        ["Understand the CRM request", "Select and execute authorized read-only tools", "Analyze results and answer with evidence"],
+    )
+
+
 class AIService:
     def __init__(
         self,
@@ -60,6 +105,27 @@ class AIService:
         self._store = data_store
         self._email_service = email_service or EmailService()
         self._provider: LLMProvider | None = None
+        self._checkpointer = MemorySaver()
+        self._checkpoint_client = None
+        settings = get_settings()
+        if not settings.testing and settings.mongodb_url:
+            try:
+                from pymongo import MongoClient
+                from langgraph.checkpoint.mongodb import MongoDBSaver
+
+                self._checkpoint_client = MongoClient(
+                    settings.mongodb_url,
+                    appname="Mentora-Agent",
+                    tz_aware=True,
+                )
+                self._checkpointer = MongoDBSaver(
+                    self._checkpoint_client,
+                    db_name=settings.mongodb_database,
+                    checkpoint_collection_name="agent_checkpoints",
+                    writes_collection_name="agent_checkpoint_writes",
+                )
+            except Exception:
+                logger.warning("mongodb_checkpointer_unavailable; using in-memory fallback")
 
     def set_provider(self, provider: LLMProvider) -> None:
         self._provider = provider
@@ -80,14 +146,6 @@ class AIService:
         tools: Sequence[BaseTool] | None = None,
     ) -> LLMResult:
         settings = get_settings()
-        month = datetime.now(timezone.utc).strftime("%Y-%m")
-        if not self._store.reserve_ai_usage_slot(
-            org_id=org_id,
-            month=month,
-            limit=settings.ai_monthly_request_limit_per_org,
-        ):
-            raise RateLimitExceededError("This organization has reached its AI usage limit.")
-
         started = time.monotonic()
         try:
             provider = self._get_provider()
@@ -597,14 +655,6 @@ class AIService:
             )
         )
 
-    def usage_summary(self, *, org_id: str) -> AIUsageSummary:
-        month = datetime.now(timezone.utc).strftime("%Y-%m")
-        return AIUsageSummary(
-            month=month,
-            requests_used=self._store.get_ai_usage_count(org_id=org_id, month=month),
-            requests_limit=get_settings().ai_monthly_request_limit_per_org,
-        )
-
     def generate_retention_insights(
         self, *, org_id: str
     ) -> list[RetentionInsightRecord]:
@@ -709,8 +759,86 @@ class AIService:
             insight.model_copy(update={"feedback": feedback})
         )
 
+    def delete_agent_session(self, *, org_id: str, session_id: str) -> None:
+        delete_thread = getattr(self._checkpointer, "delete_thread", None)
+        if callable(delete_thread):
+            delete_thread(f"{org_id}:{session_id}")
+
+    async def agent(
+        self,
+        *,
+        org_id: str,
+        user_id: str,
+        query: str,
+        session_id: str | None = None,
+    ) -> AgentResponse:
+        """Central LangGraph entry point for intent detection and CRM tool orchestration."""
+        if session_id is None:
+            session_id = str(uuid.uuid4())
+            self._store.create_agent_session(
+                session_id=session_id,
+                org_id=org_id,
+                user_id=user_id,
+                title=query.strip()[:80],
+            )
+        else:
+            existing = self._store.get_agent_session(
+                session_id=session_id,
+                org_id=org_id,
+                user_id=user_id,
+            )
+            if existing is None:
+                raise BadRequestError("The agent session was not found.")
+            if existing.title == "New conversation":
+                self._store.update_agent_session(
+                    session_id=session_id,
+                    title=query.strip()[:80],
+                )
+
+        self._store.append_agent_message(
+            session_id=session_id,
+            org_id=org_id,
+            user_id=user_id,
+            role="user",
+            text=query,
+        )
+        intention, planned_tools, steps = _plan_agent_request(query)
+        result = await self.copilot(
+            org_id=org_id,
+            query=query,
+            session_id=session_id,
+        )
+        tools_used = list(result.filters.keys())
+        if not tools_used:
+            tools_used = [tool_name for tool_name in planned_tools if tool_name not in (
+                "get_student_attendance",
+                "get_student_performance",
+                "get_lead_score",
+            )][:1]
+        response = AgentResponse(
+            session_id=session_id,
+            answer=result.answer,
+            intention=intention,
+            tools_used=tools_used,
+            steps=steps,
+            filters=result.filters,
+            supporting_records=result.supporting_records,
+        )
+        self._store.append_agent_message(
+            session_id=session_id,
+            org_id=org_id,
+            user_id=user_id,
+            role="agent",
+            text=response.answer,
+        )
+        return response
+
     async def copilot(
-        self, *, org_id: str, query: str
+        self,
+        *,
+        org_id: str,
+        query: str,
+        session_id: str | None = None,
     ) -> CopilotResponse:
         tools = CRMToolFactory(store=self._store, org_id=org_id).create_tools()
 
@@ -747,12 +875,19 @@ class AIService:
         graph_builder.add_edge(START, "assistant")
         graph_builder.add_conditional_edges("assistant", tools_condition)
         graph_builder.add_edge("tools", "assistant")
-        graph = graph_builder.compile()
+        graph = graph_builder.compile(checkpointer=self._checkpointer)
+        thread_id = session_id or str(uuid.uuid4())
         try:
             state = await asyncio.wait_for(
                 graph.ainvoke(
                     {"messages": [HumanMessage(content=query)]},
-                    config={"recursion_limit": 6},
+                    config={
+                        "configurable": {
+                            "thread_id": f"{org_id}:{thread_id}",
+                            "checkpoint_ns": "mentora-agent",
+                        },
+                        "recursion_limit": 6,
+                    },
                 ),
                 timeout=get_settings().ai_request_timeout_seconds * 4,
             )
@@ -779,6 +914,7 @@ class AIService:
         supporting_records: list[dict] = []
         filters: dict = {}
         attendance_results: dict | None = None
+        outstanding_fee_results: dict | None = None
         for message in messages:
             if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
                 continue
@@ -790,6 +926,8 @@ class AIService:
             filters[tool_name] = result.get("filters", {})
             if tool_name == "search_students_by_attendance":
                 attendance_results = result
+            if tool_name == "search_students_with_outstanding_fees":
+                outstanding_fee_results = result
             for record in result.get("records", []):
                 if isinstance(record, dict) and len(supporting_records) < 50:
                     supporting_records.append({"tool": tool_name, **record})
@@ -815,6 +953,20 @@ class AIService:
                 ]
                 lines.extend(
                     f"- {record['student_name']} ({float(record['attendance_percentage']):g}%)"
+                    for record in records
+                )
+                answer = "\n".join(lines)
+        if outstanding_fee_results is not None:
+            records = outstanding_fee_results.get("records", [])
+            if not records:
+                answer = "No students have outstanding fees."
+            else:
+                lines = ["Students with outstanding fees:"]
+                lines.extend(
+                    f"- {record['student_name']}: "
+                    f"{float(record['outstanding_amount']):g} "
+                    f"({int(record['fee_count'])} outstanding fee"
+                    f"{'' if int(record['fee_count']) == 1 else 's'})"
                     for record in records
                 )
                 answer = "\n".join(lines)

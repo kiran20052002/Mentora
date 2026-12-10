@@ -5,7 +5,10 @@ from app.repositories.store import store
 from app.schemas.ai import (
     AIDraftPublic,
     AIDraftUpdateRequest,
-    AIUsageSummary,
+    AgentRequest,
+    AgentResponse,
+    AgentSessionDetail,
+    AgentSessionPublic,
     CopilotRequest,
     CopilotResponse,
     DraftStatus,
@@ -271,8 +274,105 @@ async def crm_copilot(
     )
 
 
-@router.get("/usage", response_model=AIUsageSummary)
-async def ai_usage(
+@router.post("/agent", response_model=AgentResponse)
+async def mentora_agent(
+    payload: AgentRequest,
+    current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
-) -> AIUsageSummary:
-    return ai_service.usage_summary(org_id=current_org.id)
+) -> AgentResponse:
+    return await ai_service.agent(
+        org_id=current_org.id,
+        user_id=current_user.id,
+        query=payload.resolved_query(),
+        session_id=payload.session_id,
+    )
+
+
+@router.post("/chat", response_model=AgentResponse)
+async def mentora_agent_chat(
+    payload: AgentRequest,
+    current_user: UserRecord = Depends(get_current_user),
+    current_org: OrganizationRecord = Depends(get_current_organization),
+) -> AgentResponse:
+    return await ai_service.agent(
+        org_id=current_org.id,
+        user_id=current_user.id,
+        query=payload.resolved_query(),
+        session_id=payload.session_id,
+    )
+
+
+@router.post("/sessions", response_model=AgentSessionPublic, status_code=status.HTTP_201_CREATED)
+async def create_agent_session(
+    current_user: UserRecord = Depends(get_current_user),
+    current_org: OrganizationRecord = Depends(get_current_organization),
+) -> AgentSessionPublic:
+    import uuid
+
+    record = store.create_agent_session(
+        session_id=str(uuid.uuid4()),
+        org_id=current_org.id,
+        user_id=current_user.id,
+        title="New conversation",
+    )
+    return AgentSessionPublic.model_validate(record)
+
+
+@router.get("/sessions", response_model=list[AgentSessionPublic])
+async def list_agent_sessions(
+    current_user: UserRecord = Depends(get_current_user),
+    current_org: OrganizationRecord = Depends(get_current_organization),
+) -> list[AgentSessionPublic]:
+    records = store.list_agent_sessions(
+        org_id=current_org.id,
+        user_id=current_user.id,
+    )
+    return [AgentSessionPublic.model_validate(record) for record in records]
+
+
+@router.get("/sessions/{session_id}", response_model=AgentSessionDetail)
+async def get_agent_session(
+    session_id: str,
+    current_user: UserRecord = Depends(get_current_user),
+    current_org: OrganizationRecord = Depends(get_current_organization),
+) -> AgentSessionDetail:
+    session = store.get_agent_session(
+        session_id=session_id,
+        org_id=current_org.id,
+        user_id=current_user.id,
+    )
+    if session is None:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Agent session not found.")
+    messages = store.list_agent_messages(
+        session_id=session_id,
+        org_id=current_org.id,
+        user_id=current_user.id,
+    )
+    return AgentSessionDetail(
+        session=AgentSessionPublic.model_validate(session),
+        messages=messages,
+    )
+
+
+@router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_agent_session(
+    session_id: str,
+    current_user: UserRecord = Depends(get_current_user),
+    current_org: OrganizationRecord = Depends(get_current_organization),
+) -> None:
+    if not store.delete_agent_session(
+        session_id=session_id,
+        org_id=current_org.id,
+        user_id=current_user.id,
+    ):
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Agent session not found.")
+    ai_service.delete_agent_session(
+        org_id=current_org.id,
+        session_id=session_id,
+    )
+
+

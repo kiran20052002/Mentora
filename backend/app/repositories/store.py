@@ -14,7 +14,14 @@ from app.core.exceptions import (
 )
 from app.schemas.activity import ActivityCreateRequest, ActivityRecord
 from app.schemas.activity import ActivityPublic
-from app.schemas.ai import AIDraftRecord, AIUsageRecord, LeadScoreRecord, RetentionInsightRecord
+from app.schemas.ai import (
+    AIDraftRecord,
+    AIUsageRecord,
+    AgentMessageRecord,
+    AgentSessionRecord,
+    LeadScoreRecord,
+    RetentionInsightRecord,
+)
 from app.schemas.analytics import (
     AnalyticsReport,
     AnalyticsReportType,
@@ -136,8 +143,9 @@ class InMemoryStore:
         self._ai_drafts_by_id: dict[str, AIDraftRecord] = {}
         self._ai_retention_insights_by_id: dict[str, RetentionInsightRecord] = {}
         self._ai_usage_by_id: dict[str, AIUsageRecord] = {}
-        self._ai_usage_windows: dict[tuple[str, str], int] = {}
         self._ai_lock = threading.RLock()
+        self._agent_sessions_by_id: dict[str, AgentSessionRecord] = {}
+        self._agent_messages_by_id: dict[str, AgentMessageRecord] = {}
 
     def reset(self) -> None:
         """Clear all stored records (used for test isolation)."""
@@ -168,7 +176,8 @@ class InMemoryStore:
         self._ai_drafts_by_id.clear()
         self._ai_retention_insights_by_id.clear()
         self._ai_usage_by_id.clear()
-        self._ai_usage_windows.clear()
+        self._agent_sessions_by_id.clear()
+        self._agent_messages_by_id.clear()
 
     def create_notification(self, record: NotificationRecord) -> NotificationRecord:
         with self._notification_lock:
@@ -2188,24 +2197,135 @@ class InMemoryStore:
         records.sort(key=lambda record: record.generated_at, reverse=True)
         return records[:limit]
 
-    def reserve_ai_usage_slot(
-        self, *, org_id: str, month: str, limit: int
-    ) -> bool:
-        key = (org_id, month)
-        with self._ai_lock:
-            used = self._ai_usage_windows.get(key, 0)
-            if used >= limit:
-                return False
-            self._ai_usage_windows[key] = used + 1
-            return True
-
-    def get_ai_usage_count(self, *, org_id: str, month: str) -> int:
-        return self._ai_usage_windows.get((org_id, month), 0)
-
     def record_ai_usage(self, record: AIUsageRecord) -> AIUsageRecord:
         with self._ai_lock:
             self._ai_usage_by_id[record.id] = record
         return record
+
+    def create_agent_session(
+        self,
+        *,
+        session_id: str,
+        org_id: str,
+        user_id: str,
+        title: str,
+    ) -> AgentSessionRecord:
+        now = datetime.now(timezone.utc)
+        record = AgentSessionRecord(
+            id=session_id,
+            organization_id=org_id,
+            user_id=user_id,
+            title=title,
+            created_at=now,
+            updated_at=now,
+        )
+        self._agent_sessions_by_id[session_id] = record
+        return record
+
+    def get_agent_session(
+        self,
+        *,
+        session_id: str,
+        org_id: str,
+        user_id: str,
+    ) -> AgentSessionRecord | None:
+        record = self._agent_sessions_by_id.get(session_id)
+        if record and record.organization_id == org_id and record.user_id == user_id:
+            return record
+        return None
+
+    def list_agent_sessions(
+        self,
+        *,
+        org_id: str,
+        user_id: str,
+        limit: int = 50,
+    ) -> list[AgentSessionRecord]:
+        records = [
+            record
+            for record in self._agent_sessions_by_id.values()
+            if record.organization_id == org_id and record.user_id == user_id
+        ]
+        return sorted(records, key=lambda item: item.updated_at, reverse=True)[:limit]
+
+    def update_agent_session(
+        self,
+        *,
+        session_id: str,
+        title: str | None = None,
+    ) -> AgentSessionRecord:
+        record = self._agent_sessions_by_id[session_id]
+        updated = record.model_copy(
+            update={
+                "title": title if title is not None else record.title,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        )
+        self._agent_sessions_by_id[session_id] = updated
+        return updated
+
+    def delete_agent_session(
+        self,
+        *,
+        session_id: str,
+        org_id: str,
+        user_id: str,
+    ) -> bool:
+        record = self.get_agent_session(
+            session_id=session_id,
+            org_id=org_id,
+            user_id=user_id,
+        )
+        if record is None:
+            return False
+        del self._agent_sessions_by_id[session_id]
+        for message_id, message in list(self._agent_messages_by_id.items()):
+            if message.session_id == session_id:
+                del self._agent_messages_by_id[message_id]
+        return True
+
+    def append_agent_message(
+        self,
+        *,
+        session_id: str,
+        org_id: str,
+        user_id: str,
+        role: str,
+        text: str,
+    ) -> AgentMessageRecord:
+        record = AgentMessageRecord(
+            id=str(uuid.uuid4()),
+            session_id=session_id,
+            organization_id=org_id,
+            user_id=user_id,
+            role=role,
+            text=text,
+            created_at=datetime.now(timezone.utc),
+        )
+        self._agent_messages_by_id[record.id] = record
+        self.update_agent_session(session_id=session_id)
+        return record
+
+    def list_agent_messages(
+        self,
+        *,
+        session_id: str,
+        org_id: str,
+        user_id: str,
+        limit: int = 200,
+    ) -> list[AgentMessageRecord]:
+        if self.get_agent_session(
+            session_id=session_id,
+            org_id=org_id,
+            user_id=user_id,
+        ) is None:
+            return []
+        records = [
+            message
+            for message in self._agent_messages_by_id.values()
+            if message.session_id == session_id
+        ]
+        return sorted(records, key=lambda item: item.created_at)[-limit:]
 
     # --- Dashboard analytics and reports ---
 

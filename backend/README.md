@@ -105,8 +105,6 @@ model. Configure the following backend-only keys in `backend/.env`:
 - `GROQ_BASE_URL` defaults to `https://api.groq.com/openai/v1`.
 - `GROQ_MODEL` defaults to `openai/gpt-oss-120b`.
 - `AI_REQUEST_TIMEOUT_SECONDS` defaults to 30.
-- `AI_MONTHLY_REQUEST_LIMIT_PER_ORG` defaults to 100 model requests per
-  organization and month.
 - `AI_MAX_OUTPUT_TOKENS` defaults to 1200.
 
 The key is server-only. AI usage records retain feature/model, latency, token
@@ -143,10 +141,14 @@ Authenticated AI endpoints are organization-scoped:
   are explicitly labeled heuristic indicators, not validated predictions.
 - `POST /ai/copilot` runs a LangGraph agent with only validated, read-only CRM
   tools for lead/student/trial searches, student fees, attendance, performance,
-  and organization fee summaries. Each tool enforces organization scope and
-  bounded result limits; arbitrary MongoDB queries and write tools are not
-  exposed. Results include supporting records and filters.
-- `GET /ai/usage` reports the organization's current-month usage and limit.
+  lead scores, retention indicators, and organization fee summaries. 
+- `POST /ai/agent` is the centralized agent entry point. It classifies the CRM
+  intention, plans authorized tools, orchestrates them through LangGraph,
+  and returns the answer together with the tools, steps, filters, and evidence.
+  `POST /ai/chat` is an alias for the same agent workflow.
+- Each tool enforces organization scope and bounded result limits; arbitrary
+  MongoDB queries and write tools are not exposed. Results include supporting
+  records and filters.
 
 Copilot does not support write operations. Payment records are never changed by
 AI. Draft approval and sending are separate authenticated human actions.

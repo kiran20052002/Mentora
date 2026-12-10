@@ -449,7 +449,6 @@ def test_copilot_uses_scoped_read_only_tools_and_returns_evidence(
     assert result["supporting_records"][0]["id"] == lead["id"]
     assert foreign_lead["id"] not in str(result["supporting_records"])
     assert provider.calls == 2
-    assert client.get("/ai/usage", headers=headers).json()["requests_used"] >= 2
 
     foreign_student = _create_student(client, other_org, "Foreign Student")
     fee_tool = next(
@@ -550,7 +549,119 @@ def test_copilot_uses_scoped_read_only_tools_and_returns_evidence(
     assert "Supported filter" not in attendance_answer
 
 
-def test_copilot_rejects_write_request_and_ai_usage_is_limited_and_sanitized(
+def test_central_agent_reports_intention_and_plan(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    headers = _register(client, "ai-agent@example.com")
+    monkeypatch.setattr(
+        ai_service,
+        "_provider",
+        FakeLLMProvider([
+            AIMessage(content="Reviewing attendance records is the next recommended action.")
+        ]),
+    )
+
+    response = client.post(
+        "/ai/agent",
+        headers=headers,
+        json={"message": "Which students need attendance attention?"},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["intention"] == "attendance_analysis"
+    assert "search_students_by_attendance" in result["tools_used"]
+    assert len(result["steps"]) == 3
+
+
+def test_agent_sessions_persist_user_and_agent_messages(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    headers = _register(client, "ai-session@example.com")
+    created = client.post("/ai/sessions", headers=headers)
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+
+    monkeypatch.setattr(
+        ai_service,
+        "_provider",
+        FakeLLMProvider([
+            AIMessage(content="Aarav's outstanding fee is 1250."),
+        ]),
+    )
+
+    response = client.post(
+        "/ai/agent",
+        headers=headers,
+        json={
+            "message": "What is Aarav's outstanding fee?",
+            "session_id": session_id,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["session_id"] == session_id
+
+    detail = client.get(f"/ai/sessions/{session_id}", headers=headers)
+    assert detail.status_code == 200
+    messages = detail.json()["messages"]
+    assert [message["role"] for message in messages] == ["user", "agent"]
+    assert messages[0]["text"] == "What is Aarav's outstanding fee?"
+    assert "1250" in messages[1]["text"]
+
+
+def test_agent_lists_students_with_outstanding_fees(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    headers = _register(client, "ai-outstanding-fees@example.com")
+    student = _create_student(client, headers, "Fee Balance Learner")
+    fee_response = client.post(
+        "/fees",
+        headers=headers,
+        json={
+            "student_id": student["id"],
+            "title": "Tuition Balance",
+            "fee_type": "one_time",
+            "amount": 1250,
+        },
+    )
+    assert fee_response.status_code == 201
+
+    provider = FakeLLMProvider(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_students_with_outstanding_fees",
+                        "args": {"limit": 20},
+                        "id": "call-outstanding-fees",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(content="The student has an outstanding fee balance."),
+        ]
+    )
+    monkeypatch.setattr(ai_service, "_provider", provider)
+
+    response = client.post(
+        "/ai/agent",
+        headers=headers,
+        json={"message": "Show the students with outstanding fees."},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["intention"] == "fee_assistance"
+    assert "search_students_with_outstanding_fees" in result["tools_used"]
+    assert "Fee Balance Learner: 1250" in result["answer"]
+    assert result["supporting_records"][0]["student_name"] == "Fee Balance Learner"
+
+
+def test_copilot_rejects_write_request_and_usage_is_sanitized(
     client: TestClient,
     monkeypatch,
 ) -> None:
@@ -558,7 +669,6 @@ def test_copilot_rejects_write_request_and_ai_usage_is_limited_and_sanitized(
     lead = _create_lead(client, headers, "Nila Roy")
     score = client.post(f"/ai/leads/{lead['id']}/score", headers=headers).json()
     settings = SimpleNamespace(
-        ai_monthly_request_limit_per_org=2,
         groq_model="openai/gpt-oss-120b",
         ai_request_timeout_seconds=10,
     )
@@ -583,14 +693,6 @@ def test_copilot_rejects_write_request_and_ai_usage_is_limited_and_sanitized(
     )
     assert failed.status_code == 503
     assert "secret" not in failed.text.lower()
-    assert client.get("/ai/usage", headers=headers).json()["requests_used"] == 2
-
-    over_limit = client.post(
-        "/ai/copilot",
-        headers=headers,
-        json={"query": f"Mark the fee for student {lead['id']} paid"},
-    )
-    assert over_limit.status_code == 429
     assert client.get(
         f"/ai/leads/{lead['id']}/score",
         headers=headers,

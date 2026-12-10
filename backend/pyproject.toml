@@ -17,6 +17,7 @@ dependencies = [
     "email-validator>=2.2.0",
     "pymongo>=4.10.0",
     "langgraph>=0.2.0",
+    "langgraph-checkpoint-mongodb>=0.1.0",
     "langchain-openai>=0.3.0",
     "openai>=1.55.0",
     "celery[redis]>=5.4.0",

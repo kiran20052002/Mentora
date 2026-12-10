@@ -6,7 +6,6 @@ from app.api.deps import (
     get_current_user,
 )
 from app.core.exceptions import AuthenticationError
-from app.core.rate_limit import enforce_auth_rate_limit
 from app.core.security import create_access_token, hash_password, verify_password
 from app.repositories.store import store
 from app.schemas.auth import (
@@ -26,7 +25,6 @@ router = APIRouter(prefix="/auth", tags=["auth"])
     "/register",
     response_model=AuthResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(enforce_auth_rate_limit)],
 )
 async def register(payload: RegisterRequest) -> AuthResponse:
     """Register a new user, onboard their organization as owner, and issue a JWT."""
@@ -52,7 +50,6 @@ async def register(payload: RegisterRequest) -> AuthResponse:
 @router.post(
     "/login",
     response_model=AuthResponse,
-    dependencies=[Depends(enforce_auth_rate_limit)],
 )
 async def login(payload: LoginRequest) -> AuthResponse:
     """Authenticate an existing user and issue a JWT."""

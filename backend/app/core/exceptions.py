@@ -54,17 +54,6 @@ class BadRequestError(AppError):
         super().__init__(status.HTTP_400_BAD_REQUEST, "bad_request", message)
 
 
-class RateLimitExceededError(AppError):
-    """Raised when a client exceeds the allowed request rate."""
-
-    def __init__(
-        self, message: str = "Too many requests. Please try again later."
-    ) -> None:
-        super().__init__(
-            status.HTTP_429_TOO_MANY_REQUESTS, "rate_limit_exceeded", message
-        )
-
-
 class ServiceUnavailableError(AppError):
     """Raised when a configured external service cannot fulfill a request."""
 

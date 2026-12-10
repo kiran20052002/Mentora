@@ -134,12 +134,6 @@ class AIUsageRecord(BaseModel):
     error_code: str | None = None
 
 
-class AIUsageSummary(BaseModel):
-    month: str
-    requests_used: int
-    requests_limit: int
-
-
 class FeeAssistantRequest(BaseModel):
     question: str = Field(..., min_length=3, max_length=1000)
 
@@ -173,3 +167,62 @@ class CopilotResponse(BaseModel):
     answer: str
     filters: dict[str, Any] = Field(default_factory=dict)
     supporting_records: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AgentRequest(BaseModel):
+    query: str | None = Field(default=None, min_length=3, max_length=1000)
+    message: str | None = Field(default=None, min_length=3, max_length=1000)
+    question: str | None = Field(default=None, min_length=3, max_length=1000)
+    session_id: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @field_validator("query", "message", "question")
+    @classmethod
+    def strip_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+    def resolved_query(self) -> str:
+        value = self.message or self.query or self.question
+        if not value:
+            raise ValueError("Please enter a CRM request.")
+        return value
+
+
+class AgentResponse(BaseModel):
+    session_id: str | None = None
+    answer: str
+    intention: str
+    tools_used: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    filters: dict[str, Any] = Field(default_factory=dict)
+    supporting_records: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AgentSessionRecord(BaseModel):
+    id: str
+    organization_id: str
+    user_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class AgentSessionPublic(AgentSessionRecord):
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AgentMessageRecord(BaseModel):
+    id: str
+    session_id: str
+    organization_id: str
+    user_id: str
+    role: Literal["user", "agent"]
+    text: str
+    created_at: datetime
+
+
+class AgentSessionDetail(BaseModel):
+    session: AgentSessionPublic
+    messages: list[AgentMessageRecord]

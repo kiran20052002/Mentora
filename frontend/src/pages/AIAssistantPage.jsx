@@ -1,42 +1,52 @@
-import { useEffect, useState } from 'react'
-import { AIEmailDraft } from '../components/AIEmailDraft'
+import { useEffect, useRef, useState } from 'react'
 import { AIFormattedText } from '../components/AIFormattedText'
 import { useAuth } from '../context/AuthContext'
 import { apiRequest } from '../lib/api'
 
+const suggestedRequests = [
+  'Which leads need follow-up this week?',
+  'Which students have attendance below 75%?',
+  'Show the students with outstanding fees.',
+  'Which students may need retention attention?',
+  'Summarize the current trial pipeline.',
+]
+
 export function AIAssistantPage() {
   const { token } = useAuth()
-  const [students, setStudents] = useState([])
-  const [selectedStudentId, setSelectedStudentId] = useState('')
-  const [fees, setFees] = useState([])
-  const [emailDrafts, setEmailDrafts] = useState([])
-  const [usage, setUsage] = useState(null)
-  const [insights, setInsights] = useState([])
-  const [query, setQuery] = useState('')
-  const [copilotResult, setCopilotResult] = useState(null)
-  const [feeQuestion, setFeeQuestion] = useState('')
-  const [feeAnswer, setFeeAnswer] = useState(null)
-  const [draft, setDraft] = useState(null)
-  const [feedback, setFeedback] = useState({})
+  const [agentQuery, setAgentQuery] = useState('')
+  const [conversation, setConversation] = useState([])
+  const [sessions, setSessions] = useState([])
+  const [activeSessionId, setActiveSessionId] = useState(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const bottomRef = useRef(null)
+
+  const loadSession = async (sessionId) => {
+    const detail = await apiRequest(`/ai/sessions/${encodeURIComponent(sessionId)}`, { token })
+    setActiveSessionId(sessionId)
+    setConversation(
+      detail.messages.map((message) =>
+        message.role === 'agent'
+          ? { role: 'agent', result: { answer: message.text } }
+          : { role: 'user', text: message.text },
+      ),
+    )
+  }
 
   useEffect(() => {
     let active = true
-    Promise.all([
-      apiRequest('/students', { token }),
-      apiRequest('/ai/usage', { token }),
-      apiRequest('/ai/retention/insights', { token }),
-    ])
-      .then(([studentData, usageData, insightData]) => {
+    apiRequest('/ai/sessions', { token })
+      .then((sessionData) => {
         if (!active) return
-        setStudents(studentData)
-        setSelectedStudentId(studentData[0]?.id || '')
-        setUsage(usageData)
-        setInsights(insightData)
+        setSessions(sessionData)
+        if (sessionData.length) {
+          loadSession(sessionData[0].id).catch((requestError) => {
+            if (active) setError(requestError.message || 'Failed to load the conversation.')
+          })
+        }
       })
       .catch((requestError) => {
-        if (active) setError(requestError.message || 'Failed to load AI workspace.')
+        if (active) setError(requestError.message || 'Failed to load the agent.')
       })
     return () => {
       active = false
@@ -44,350 +54,208 @@ export function AIAssistantPage() {
   }, [token])
 
   useEffect(() => {
-    let active = true
-    const fetchStudentRecords = async () => {
-      if (!selectedStudentId) {
-        setFees([])
-        setEmailDrafts([])
-        return
-      }
-      try {
-        const [records, draftRecords] = await Promise.all([
-          apiRequest(`/fees?student_id=${encodeURIComponent(selectedStudentId)}`, { token }),
-          apiRequest(`/ai/drafts?student_id=${encodeURIComponent(selectedStudentId)}`, { token }),
-        ])
-        if (!active) return
-        setFees(records)
-        setEmailDrafts(draftRecords)
-      } catch (requestError) {
-        if (active) setError(requestError.message || 'Failed to load student fees.')
-      }
+    if (typeof bottomRef.current?.scrollIntoView === 'function') {
+      bottomRef.current.scrollIntoView({ behavior: 'smooth' })
     }
-    fetchStudentRecords()
-    return () => {
-      active = false
-    }
-  }, [selectedStudentId, token])
+  }, [conversation, busy])
 
-  const runCopilot = async (event) => {
-    event.preventDefault()
-    setBusy(true)
-    setError('')
-    setCopilotResult(null)
-    try {
-      const result = await apiRequest('/ai/copilot', {
-        method: 'POST',
-        token,
-        body: { query },
-      })
-      setCopilotResult(result)
-      setUsage(await apiRequest('/ai/usage', { token }))
-    } catch (requestError) {
-      setError(requestError.message || 'Copilot could not answer this question.')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const askFeeQuestion = async (event) => {
-    event.preventDefault()
-    if (!selectedStudentId) return
-    setBusy(true)
-    setError('')
-    setFeeAnswer(null)
-    try {
-      const result = await apiRequest(
-        `/ai/students/${encodeURIComponent(selectedStudentId)}/fees/answer`,
-        { method: 'POST', token, body: { question: feeQuestion } }
-      )
-      setFeeAnswer(result)
-      setUsage(await apiRequest('/ai/usage', { token }))
-    } catch (requestError) {
-      setError(requestError.message || 'Fee assistant could not answer.')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const createReminder = async (feeId) => {
-    setBusy(true)
+  const startNewChat = async () => {
     setError('')
     try {
-      const result = await apiRequest(
-        `/ai/students/${encodeURIComponent(selectedStudentId)}/fees/${encodeURIComponent(feeId)}/reminder-draft`,
-        { method: 'POST', token }
-      )
-      setDraft(result)
-      setEmailDrafts((current) => [result, ...current])
-      setUsage(await apiRequest('/ai/usage', { token }))
-    } catch (requestError) {
-      setError(requestError.message || 'Could not create a fee reminder draft.')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const generateInsights = async () => {
-    setBusy(true)
-    setError('')
-    try {
-      const records = await apiRequest('/ai/retention/insights/generate', {
+      const session = await apiRequest('/ai/sessions', {
         method: 'POST',
         token,
       })
-      setInsights(records)
+      setSessions((current) => [session, ...current])
+      setActiveSessionId(session.id)
+      setConversation([])
+      setAgentQuery('')
     } catch (requestError) {
-      setError(requestError.message || 'Could not generate retention insights.')
-    } finally {
-      setBusy(false)
+      setError(requestError.message || 'Failed to start a new conversation.')
     }
   }
 
-  const submitFeedback = async (insightId) => {
-    setError('')
+  const deleteSession = async (sessionId) => {
     try {
-      const updated = await apiRequest(
-        `/ai/retention/insights/${encodeURIComponent(insightId)}/feedback`,
-        {
+      await apiRequest(`/ai/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+        token,
+      })
+      setSessions((current) => current.filter((session) => session.id !== sessionId))
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(null)
+        setConversation([])
+      }
+    } catch (requestError) {
+      setError(requestError.message || 'Failed to delete the conversation.')
+    }
+  }
+
+  const runAgent = async (event) => {
+    event?.preventDefault()
+    const request = agentQuery.trim()
+    if (request.length < 3) return
+
+    setBusy(true)
+    setError('')
+    setConversation((current) => [...current, { role: 'user', text: request }])
+    setAgentQuery('')
+
+    try {
+      let sessionId = activeSessionId
+      if (!sessionId) {
+        const session = await apiRequest('/ai/sessions', {
           method: 'POST',
           token,
-          body: { feedback: feedback[insightId] || '' },
-        }
-      )
-      setInsights((current) =>
-        current.map((item) => (item.id === updated.id ? updated : item))
-      )
-      setFeedback((current) => ({ ...current, [insightId]: '' }))
+        })
+        sessionId = session.id
+        setSessions((current) => [session, ...current])
+        setActiveSessionId(sessionId)
+      }
+
+      const result = await apiRequest('/ai/agent', {
+        method: 'POST',
+        token,
+        body: { message: request, session_id: sessionId },
+      })
+      setConversation((current) => [...current, { role: 'agent', result }])
+      setSessions(await apiRequest('/ai/sessions', { token }))
     } catch (requestError) {
-      setError(requestError.message || 'Could not save feedback.')
+      setError(requestError.message || 'The Mentora Agent could not complete this request.')
+    } finally {
+      setBusy(false)
     }
   }
 
   return (
-    <div className="space-y-6">
-      <header className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900">AI Assistant</h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Read-only CRM answers and evidence-based recommendations. AI email
-            drafts require review, approval, and a separate send action.
-          </p>
-        </div>
-        {usage ? (
-          <p className="rounded-lg bg-indigo-50 px-3 py-2 text-xs font-medium text-indigo-800">
-            AI requests this month: {usage.requests_used} / {usage.requests_limit}
-          </p>
-        ) : null}
-      </header>
-
-      {error ? (
-        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          {error}
-        </div>
-      ) : null}
-
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-        <div>
-          <h2 className="text-base font-semibold text-slate-900">CRM Copilot</h2>
-          <p className="mt-1 text-xs text-slate-500">
-            Copilot can search approved CRM data only. It cannot change records or
-            send messages.
-          </p>
-        </div>
-        <form onSubmit={runCopilot} className="flex flex-col gap-2 sm:flex-row">
-          <label htmlFor="copilot-query" className="sr-only">Ask Mentora</label>
-          <input
-            id="copilot-query"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Which students have attendance below 75%?"
-            maxLength={1000}
-            className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm"
-          />
-          <button
-            type="submit"
-            disabled={busy || query.trim().length < 3}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
-          >
-            Ask Copilot
-          </button>
-        </form>
-        {copilotResult ? (
-          <div>
-            <AIFormattedText text={copilotResult.answer} className="text-sm" />
-          </div>
-        ) : null}
-      </section>
-
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-        <div>
-          <h2 className="text-base font-semibold text-slate-900">Fee Assistant</h2>
-          <p className="mt-1 text-xs text-slate-500">
-            Answers use the selected student’s authorized fee records. AI cannot
-            modify payments or mark fees paid.
-          </p>
-        </div>
-        <label htmlFor="fee-student" className="block text-xs font-medium text-slate-700">
-          Student
-          <select
-            id="fee-student"
-            value={selectedStudentId}
-            onChange={(event) => {
-              setSelectedStudentId(event.target.value)
-              setFeeAnswer(null)
-            }}
-            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-          >
-            {students.map((student) => (
-              <option key={student.id} value={student.id}>{student.student_name}</option>
-            ))}
-          </select>
-        </label>
-        <form onSubmit={askFeeQuestion} className="flex flex-col gap-2 sm:flex-row">
-          <label htmlFor="fee-question" className="sr-only">Ask about fees</label>
-          <input
-            id="fee-question"
-            value={feeQuestion}
-            onChange={(event) => setFeeQuestion(event.target.value)}
-            placeholder="What is currently outstanding?"
-            maxLength={1000}
-            className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm"
-          />
-          <button
-            type="submit"
-            disabled={busy || !selectedStudentId || feeQuestion.trim().length < 3}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
-          >
-            Ask about fees
-          </button>
-        </form>
-        {feeAnswer ? (
-          <div className="rounded-lg bg-slate-50 p-4 space-y-2">
-            <AIFormattedText text={feeAnswer.answer} className="text-sm" />
-            <ul className="space-y-1">
-              {feeAnswer.supporting_records.map((record) => (
-                <li key={record.fee_id} className="text-xs text-slate-600">
-                  {record.title}: {record.status}; paid {record.total_paid}; outstanding {record.outstanding_amount}
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-        <div className="space-y-2">
-          {fees.length ? fees.map((fee) => (
-            <div key={fee.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 p-3">
-              <p className="text-sm text-slate-700">
-                {fee.title} · outstanding {fee.outstanding_amount}
-              </p>
-              <button
-                type="button"
-                onClick={() => createReminder(fee.id)}
-                disabled={busy || fee.outstanding_amount <= 0}
-                className="rounded-lg border border-indigo-200 px-3 py-1.5 text-xs font-semibold text-indigo-700 disabled:opacity-50"
-              >
-                Draft reminder
-              </button>
-            </div>
-          )) : (
-            <p className="text-xs text-slate-500">No fees found for this student.</p>
-          )}
-        </div>
-        {emailDrafts.length ? (
-          <div className="space-y-2 border-t border-slate-200 pt-4">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Recent fee email drafts
-            </h3>
-            {emailDrafts.map((item) => (
-              <div key={item.id} className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs text-slate-600">
-                  {item.subject} · {item.status}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setDraft(item)}
-                  className="text-xs font-semibold text-indigo-700 underline"
-                >
-                  Review status
-                </button>
-              </div>
-            ))}
-          </div>
-        ) : null}
-        {draft ? (
-          <AIEmailDraft
-            key={draft.id}
-            draft={draft}
-            token={token}
-            onChange={(updated) => {
-              setDraft(updated)
-              setEmailDrafts((current) =>
-                current.map((item) => (item.id === updated.id ? updated : item))
-              )
-            }}
-            onError={setError}
-          />
-        ) : null}
-      </section>
-
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">Student retention indicators</h2>
-            <p className="mt-1 text-xs text-amber-700">
-              Heuristic indicators from attendance and test records, not validated predictions.
-            </p>
-          </div>
+    <div className="-m-4 flex min-h-[calc(100vh-4rem)] overflow-hidden rounded-2xl border border-slate-200 bg-white sm:-m-6">
+      <aside className="hidden w-72 shrink-0 flex-col border-r border-slate-800 bg-slate-950 text-slate-100 md:flex">
+        <div className="flex h-16 items-center justify-between border-b border-slate-800 px-4">
+          <p className="text-sm font-bold">History</p>
           <button
             type="button"
-            onClick={generateInsights}
-            disabled={busy}
-            className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 disabled:opacity-60"
+            onClick={startNewChat}
+            className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 text-xl text-white hover:bg-indigo-500"
+            aria-label="Start new chat"
           >
-            Analyze recent records
+            +
           </button>
         </div>
-        {insights.length ? insights.map((insight) => (
-          <article key={insight.id} className="rounded-lg border border-slate-200 p-4 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-slate-900">{insight.student_name}</h3>
-              <span className="text-xs font-medium uppercase text-amber-700">
-                {insight.risk_level} heuristic indicator · {insight.heuristic_score}/100
-              </span>
-            </div>
-            <p className="text-sm text-slate-700">{insight.recommendation}</p>
-            <p className="text-xs text-slate-500">
-              Evidence: {insight.evidence.indicators?.join(', ') || 'No indicator details'}
+        <div className="flex-1 space-y-1 overflow-y-auto p-3">
+          {sessions.length === 0 ? (
+            <p className="px-2 py-3 text-xs font-medium uppercase tracking-wide text-slate-500">
+              No recent sessions
             </p>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <label htmlFor={`feedback-${insight.id}`} className="sr-only">Feedback</label>
-              <input
-                id={`feedback-${insight.id}`}
-                value={feedback[insight.id] || ''}
-                onChange={(event) => setFeedback((current) => ({
-                  ...current,
-                  [insight.id]: event.target.value,
-                }))}
-                placeholder="Share tutor feedback"
-                maxLength={1000}
-                className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
-              <button
-                type="button"
-                onClick={() => submitFeedback(insight.id)}
-                disabled={(feedback[insight.id] || '').trim().length < 2}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 disabled:opacity-50"
+          ) : (
+            sessions.map((session) => (
+              <div
+                key={session.id}
+                className={`group flex items-center rounded-lg ${activeSessionId === session.id ? 'bg-slate-800' : 'hover:bg-slate-900'}`}
               >
-                Save feedback
-              </button>
+                <button
+                  type="button"
+                  onClick={() => loadSession(session.id).catch((requestError) => setError(requestError.message))}
+                  className="min-w-0 flex-1 px-3 py-2 text-left"
+                >
+                  <span className="block truncate text-sm">{session.title}</span>
+                  <span className="block text-xs text-slate-500">
+                    {new Date(session.updated_at).toLocaleDateString()}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => deleteSession(session.id)}
+                  className="mr-2 hidden rounded px-2 py-1 text-xs text-slate-400 hover:text-white group-hover:block"
+                  aria-label={`Delete ${session.title}`}
+                >
+                  Delete
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </aside>
+
+      <main className="flex min-w-0 flex-1 flex-col bg-slate-50">
+        <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-5">
+          <div>
+            <h1 className="text-lg font-bold text-slate-900">Mentora Agent</h1>
+          </div>
+        </header>
+
+        {error ? (
+          <div role="alert" className="mx-5 mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            {error}
+          </div>
+        ) : null}
+
+        <section aria-live="polite" className="flex-1 overflow-y-auto px-5 py-6">
+          {conversation.length === 0 ? (
+            <div className="mx-auto flex min-h-[55vh] max-w-3xl flex-col items-center justify-center text-center">
+              <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-xl text-white shadow-lg shadow-indigo-200">
+                M
+              </div>
+              <p className="mt-2 text-sm text-slate-500">
+                Ask about leads, students, attendance, academics, fees, trials, retention, and email context.
+              </p>
+              <div className="mt-8 flex flex-wrap justify-center gap-2">
+                {suggestedRequests.map((suggestion) => (
+                  <button
+                    key={suggestion}
+                    type="button"
+                    onClick={() => setAgentQuery(suggestion)}
+                    className="rounded-full border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-sm hover:border-indigo-300 hover:text-indigo-700"
+                  >
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
             </div>
-            {insight.feedback?.length ? (
-              <p className="text-xs text-slate-500">Tutor feedback recorded: {insight.feedback.length}</p>
-            ) : null}
-          </article>
-        )) : (
-          <p className="text-sm text-slate-500">No retention indicators generated yet.</p>
-        )}
-      </section>
+          ) : (
+            <div className="mx-auto max-w-3xl space-y-4">
+              {conversation.map((message, index) =>
+                message.role === 'user' ? (
+                  <div key={index} className="flex justify-end">
+                    <div className="max-w-[80%] rounded-2xl rounded-br-md bg-indigo-600 px-4 py-3 text-sm text-white">
+                      {message.text}
+                    </div>
+                  </div>
+                ) : (
+                  <div key={index} className="max-w-[90%] rounded-2xl rounded-bl-md border border-slate-200 bg-white px-4 py-3">
+                    <AIFormattedText text={message.result.answer} />
+                  </div>
+                ),
+              )}
+              {busy ? (
+                <div className="max-w-[90%] rounded-2xl rounded-bl-md border border-slate-200 bg-white px-4 py-3 text-sm text-slate-500">
+                  Thinking...
+                </div>
+              ) : null}
+              <div ref={bottomRef} />
+            </div>
+          )}
+        </section>
+
+        <form onSubmit={runAgent} className="border-t border-slate-200 bg-white p-4">
+          <div className="mx-auto flex max-w-3xl gap-2">
+            <label htmlFor="agent-query" className="sr-only">Ask the Mentora Agent</label>
+            <input
+              id="agent-query"
+              value={agentQuery}
+              onChange={(event) => setAgentQuery(event.target.value)}
+              placeholder="Ask Mentora..."
+              className="min-w-0 flex-1 rounded-lg border border-slate-300 px-4 py-3 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+            />
+            <button
+              type="submit"
+              disabled={busy || agentQuery.trim().length < 3}
+              className="rounded-lg bg-indigo-600 px-5 py-3 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Send
+            </button>
+          </div>
+        </form>
+      </main>
     </div>
   )
 }

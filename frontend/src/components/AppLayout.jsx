@@ -27,7 +27,7 @@ export function AppLayout() {
         </div>
         <nav className="flex gap-1 overflow-x-auto px-3 py-2 md:flex-1 md:flex-col md:overflow-y-auto md:overflow-x-hidden">
           <NavLink to="/ai" className={navLinkClass}>
-            AI Assistant
+            Mentora Agent
           </NavLink>
           <NavLink to="/dashboard" className={navLinkClass}>
             Dashboard

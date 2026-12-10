@@ -11,7 +11,14 @@ from pymongo import ReturnDocument
 
 from app.core.exceptions import ConflictError
 from app.repositories.store import InMemoryStore
-from app.schemas.ai import AIDraftRecord, AIUsageRecord, LeadScoreRecord, RetentionInsightRecord
+from app.schemas.ai import (
+    AIDraftRecord,
+    AIUsageRecord,
+    AgentMessageRecord,
+    AgentSessionRecord,
+    LeadScoreRecord,
+    RetentionInsightRecord,
+)
 from app.schemas.academic import PerformancePoint, TestRecord, TestResultRecord
 from app.schemas.activity import ActivityRecord
 from app.schemas.attendance import AttendanceEntryRecord, AttendanceSessionRecord
@@ -327,7 +334,12 @@ class MongoStore(InMemoryStore):
             database["ai_retention_insights"], RetentionInsightRecord
         )
         self._ai_usage_by_id = MongoRecordMap(database["ai_usage"], AIUsageRecord)
-        self._ai_usage_windows = MongoValueMap(database["ai_usage_windows"])
+        self._agent_sessions_by_id = MongoRecordMap(
+            database["agent_sessions"], AgentSessionRecord
+        )
+        self._agent_messages_by_id = MongoRecordMap(
+            database["agent_messages"], AgentMessageRecord
+        )
 
         self._users_by_id.collection.create_index("email", unique=True)
         for collection_name in (
@@ -350,6 +362,8 @@ class MongoStore(InMemoryStore):
             "ai_email_drafts",
             "ai_retention_insights",
             "ai_usage",
+            "agent_sessions",
+            "agent_messages",
         ):
             database[collection_name].create_index("organization_id")
         for collection_name, resource_field in (
@@ -436,29 +450,9 @@ class MongoStore(InMemoryStore):
                 [("organization_id", 1), (date_field, 1)]
             )
 
-    def reserve_ai_usage_slot(
-        self, *, org_id: str, month: str, limit: int
-    ) -> bool:
-        collection = self._ai_usage_windows.collection
-        key = _mongo_key((org_id, month))
-        try:
-            result = collection.update_one(
-                {"_id": key, "value": {"$lt": limit}},
-                {"$inc": {"value": 1}},
-            )
-            if result.matched_count:
-                return True
-            result = collection.update_one(
-                {"_id": key},
-                {"$setOnInsert": {"value": 1}},
-                upsert=True,
-            )
-            return result.upserted_id is not None
-        except DuplicateKeyError:
-            return False
-
-    def get_ai_usage_count(self, *, org_id: str, month: str) -> int:
-        return self._ai_usage_windows.get((org_id, month), 0)
+    def record_ai_usage(self, record: AIUsageRecord) -> AIUsageRecord:
+        self._ai_usage_by_id[record.id] = record
+        return record
 
     def claim_ai_draft_for_sending(
         self, *, draft_id: str, org_id: str

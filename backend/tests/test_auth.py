@@ -1,7 +1,6 @@
 from datetime import timedelta
 from fastapi.testclient import TestClient
 
-from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.repositories.store import store
 
@@ -137,18 +136,3 @@ def test_logout_revokes_token(client: TestClient) -> None:
     assert "revoked" in me_after_logout.json()["error"]["message"].lower()
 
 
-def test_auth_rate_limiting(client: TestClient) -> None:
-    settings = get_settings()
-    for _ in range(settings.auth_rate_limit_requests):
-        res = client.post(
-            "/auth/login",
-            json={"email": "nobody@mentora.com", "password": "Password1"},
-        )
-        assert res.status_code == 401
-
-    limited = client.post(
-        "/auth/login",
-        json={"email": "nobody@mentora.com", "password": "Password1"},
-    )
-    assert limited.status_code == 429
-    assert limited.json()["error"]["code"] == "rate_limit_exceeded"

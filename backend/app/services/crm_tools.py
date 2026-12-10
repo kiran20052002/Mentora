@@ -29,6 +29,10 @@ class StudentIdArgs(BaseModel):
     student_id: str = Field(..., min_length=1, max_length=100)
 
 
+class LeadIdArgs(BaseModel):
+    lead_id: str = Field(..., min_length=1, max_length=100)
+
+
 class AttendanceArgs(StudentIdArgs):
     days: int = Field(default=30, ge=7, le=90)
 
@@ -37,6 +41,10 @@ class AttendanceSearchArgs(BaseModel):
     threshold: float = Field(default=75, ge=0, le=100)
     comparison: Literal["above", "at_or_above", "below", "at_or_below"] = "above"
     days: int = Field(default=30, ge=7, le=90)
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class OutstandingFeeSearchArgs(BaseModel):
     limit: int = Field(default=20, ge=1, le=100)
 
 
@@ -269,6 +277,56 @@ class CRMToolFactory:
                 average_percentage=performance.average_percentage,
             )
 
+        @tool("get_lead_score", args_schema=LeadIdArgs)
+        def get_lead_score(lead_id: str) -> str:
+            """Read the latest calculated and reviewed lead score for one organization lead."""
+            lead = store.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+            score = store.get_latest_ai_lead_score_for_org(
+                lead_id=lead.id,
+                org_id=org_id,
+            )
+            return _tool_result(
+                filters={"lead_id": lead_id},
+                records=[
+                    {
+                        "lead_id": lead.id,
+                        "student_name": lead.student_name,
+                        "stage": lead.stage,
+                        "rule_score": score.rule_score,
+                        "score": score.score,
+                        "state": score.state,
+                        "factors": score.factors,
+                        "explanation": score.explanation,
+                    }
+                ],
+                total=1,
+            )
+
+        @tool
+        def list_retention_indicators(limit: int = 20) -> str:
+            """List saved student retention indicators generated from attendance and academic records."""
+            if limit < 1:
+                limit = 1
+            records = store.list_ai_retention_insights_for_org(
+                org_id=org_id,
+                limit=min(limit, 100),
+            )
+            return _tool_result(
+                filters={"limit": limit},
+                records=[
+                    {
+                        "student_id": item.student_id,
+                        "student_name": item.student_name,
+                        "risk_level": item.risk_level,
+                        "heuristic_score": item.heuristic_score,
+                        "evidence": item.evidence,
+                        "recommendation": item.recommendation,
+                    }
+                    for item in records
+                ],
+                total=len(records),
+            )
+
         @tool
         def get_organization_fee_summary() -> str:
             """Read the authenticated organization's collected and outstanding totals."""
@@ -284,6 +342,47 @@ class CRMToolFactory:
                 total=1,
             )
 
+        @tool("search_students_with_outstanding_fees", args_schema=OutstandingFeeSearchArgs)
+        def search_students_with_outstanding_fees(limit: int = 20) -> str:
+            """List students who have one or more unpaid or partially paid fee balances."""
+            balances: dict[str, dict[str, object]] = {}
+            for fee in store.list_fees(org_id=org_id):
+                if fee.outstanding_amount <= 0:
+                    continue
+                student = store.get_student_public_for_org(
+                    student_id=fee.student_id,
+                    org_id=org_id,
+                )
+                current = balances.setdefault(
+                    student.id,
+                    {
+                        "student_id": student.id,
+                        "student_name": student.student_name,
+                        "grade": student.grade,
+                        "outstanding_amount": 0.0,
+                        "fee_count": 0,
+                    },
+                )
+                current["outstanding_amount"] = round(
+                    float(current["outstanding_amount"]) + fee.outstanding_amount,
+                    2,
+                )
+                current["fee_count"] = int(current["fee_count"]) + 1
+
+            results = sorted(
+                balances.values(),
+                key=lambda record: (
+                    -float(record["outstanding_amount"]),
+                    str(record["student_name"]),
+                ),
+            )
+            records = results[:limit]
+            return _tool_result(
+                filters={"limit": limit},
+                records=records,
+                total=len(results),
+            )
+
         return [
             search_leads,
             search_students,
@@ -292,7 +391,10 @@ class CRMToolFactory:
             get_student_attendance,
             search_students_by_attendance,
             get_student_performance,
+            get_lead_score,
+            list_retention_indicators,
             get_organization_fee_summary,
+            search_students_with_outstanding_fees,
         ]
 
 
