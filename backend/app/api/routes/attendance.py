@@ -19,7 +19,7 @@ router = APIRouter(prefix="/attendance", tags=["attendance"])
 
 
 @router.get("/sessions", response_model=list[AttendanceSessionPublic])
-async def list_sessions(
+def list_sessions(
     batch_id: str | None = Query(default=None),
     from_date: date | None = Query(default=None),
     to_date: date | None = Query(default=None),
@@ -35,7 +35,7 @@ async def list_sessions(
     response_model=AttendanceSessionPublic,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_session(
+def create_session(
     payload: AttendanceSessionCreateRequest,
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -46,7 +46,7 @@ async def create_session(
 
 
 @router.get("/sessions/{session_id}", response_model=AttendanceSessionPublic)
-async def get_session(
+def get_session(
     session_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> AttendanceSessionPublic:
@@ -54,7 +54,7 @@ async def get_session(
 
 
 @router.get("/sessions/{session_id}/records", response_model=list[AttendanceEntryPublic])
-async def list_session_records(
+def list_session_records(
     session_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> list[AttendanceEntryPublic]:
@@ -68,7 +68,7 @@ async def list_session_records(
     response_model=AttendanceEntryPublic,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_record(
+def create_record(
     session_id: str,
     payload: AttendanceEntryCreateRequest,
     current_user: UserRecord = Depends(get_current_user),
@@ -83,7 +83,7 @@ async def create_record(
     "/sessions/{session_id}/records/{student_id}",
     response_model=AttendanceEntryPublic,
 )
-async def update_record(
+def update_record(
     session_id: str,
     student_id: str,
     payload: AttendanceEntryUpdateRequest,
@@ -97,7 +97,7 @@ async def update_record(
 
 
 @router.get("/history", response_model=list[AttendanceEntryPublic])
-async def attendance_history(
+def attendance_history(
     batch_id: str | None = Query(default=None),
     student_id: str | None = Query(default=None),
     from_date: date | None = Query(default=None),
@@ -112,7 +112,7 @@ async def attendance_history(
 
 
 @router.get("/summary", response_model=AttendanceSummary)
-async def attendance_summary(
+def attendance_summary(
     batch_id: str | None = Query(default=None),
     student_id: str | None = Query(default=None),
     from_date: date | None = Query(default=None),

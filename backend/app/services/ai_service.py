@@ -6,7 +6,13 @@ import time
 import uuid
 from collections.abc import Sequence
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+    trim_messages,
+)
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import START, MessagesState, StateGraph
@@ -15,6 +21,7 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from app.core.config import get_settings
 from app.core.exceptions import (
+    AppError,
     BadRequestError,
     ConflictError,
     NotFoundError,
@@ -25,6 +32,7 @@ from app.schemas.ai import (
     AIDraftRecord,
     AIDraftUpdateRequest,
     AgentResponse,
+    FollowUpDraftRequest,
     AIUsageRecord,
     CopilotResponse,
     FeeAssistantResponse,
@@ -48,6 +56,44 @@ from app.services.llm_provider import (
 )
 
 logger = logging.getLogger("mentora.ai")
+
+# Upper bound on prior conversation messages replayed to the model per step.
+_AGENT_HISTORY_WINDOW = 40
+
+
+def _recent_history(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Keep the latest turns of a long session without splitting tool-call pairs."""
+    if len(messages) <= _AGENT_HISTORY_WINDOW:
+        return messages
+    trimmed = trim_messages(
+        messages,
+        max_tokens=_AGENT_HISTORY_WINDOW,
+        token_counter=len,
+        strategy="last",
+        start_on="human",
+        allow_partial=False,
+    )
+    return trimmed or messages[-_AGENT_HISTORY_WINDOW:]
+
+
+def _tool_error_message(exc: Exception) -> str:
+    """Turn a failed tool call into data the model can recover from."""
+    if isinstance(exc, AppError):
+        message = exc.message
+    elif isinstance(exc, (ValueError, TypeError)):
+        message = "The tool arguments were invalid. Check ids and value formats."
+    else:
+        logger.exception("agent_tool_failed")
+        message = "The tool failed unexpectedly."
+    return json.dumps(
+        {
+            "error": message,
+            "hint": "If an id was wrong, look it up with a search tool and retry.",
+            "filters": {},
+            "records": [],
+            "total": 0,
+        }
+    )
 
 
 def _plan_agent_request(query: str) -> tuple[str, list[str], list[str]]:
@@ -87,6 +133,18 @@ def _plan_agent_request(query: str) -> tuple[str, list[str], list[str]]:
             "retention_analysis",
             ["search_students", "get_student_attendance", "get_student_performance"],
             ["Identify students that need review", "Read attendance and academic records", "Generate evidence-based attention indicators"],
+        )
+    if any(word in text for word in ("batch", "class schedule", "capacity", "seats")):
+        return (
+            "batch_overview",
+            ["search_batches", "get_batch_students"],
+            ["Identify the batch scope", "Read authorized batch records", "Summarize schedules, capacity, and students"],
+        )
+    if any(word in text for word in ("dashboard", "kpi", "overview", "how is the institute", "summary of", "conversion rate", "revenue")):
+        return (
+            "institute_overview",
+            ["get_dashboard_metrics", "get_lead_pipeline_counts"],
+            ["Identify the reporting period", "Read organization metrics", "Summarize key figures"],
         )
     if any(word in text for word in ("score", "lead", "inquiry", "prospect", "pipeline")):
         return (
@@ -410,43 +468,86 @@ class AIService:
         return self._store.update_ai_lead_score(updated)
 
     async def create_follow_up_draft(
-        self, *, lead_id: str, org_id: str, user: UserRecord
+        self,
+        *,
+        lead_id: str,
+        org_id: str,
+        user: UserRecord,
+        request: FollowUpDraftRequest | None = None,
     ) -> AIDraftRecord:
+        request = request or FollowUpDraftRequest()
         lead = self._store.get_lead_for_org(lead_id=lead_id, org_id=org_id)
         contact = self._contact_for_lead(lead, org_id)
+        organization = self._store.get_organization_by_id(org_id)
         activities = self._store.list_lead_activities(lead_id=lead.id, org_id=org_id)
         trials = self._store.list_trials(org_id=org_id, lead_id=lead.id)
-        recent_trials = sorted(
-            trials,
-            key=lambda item: item.updated_at,
-            reverse=True,
-        )[:5]
+        today = datetime.now(timezone.utc).date()
+
+        upcoming_trial = next(
+            (
+                trial
+                for trial in trials  # sorted by date and time ascending
+                if trial.status == "Scheduled" and trial.scheduled_date >= today
+            ),
+            None,
+        )
+        past_trials = [
+            trial
+            for trial in trials
+            if trial.status in {"Completed", "No-show"} or trial.scheduled_date < today
+        ]
+        latest_trial = past_trials[-1] if past_trials else None
+        last_contact = activities[0].created_at.date() if activities else None
+
         context = {
+            "today": _friendly_date(today),
+            "recipient_parent_name": contact.parent_name,
+            "student_name": lead.student_name,
             "student_first_name": lead.student_name.split()[0],
             "grade": lead.grade,
             "subject": lead.subject,
-            "stage": lead.stage,
-            "source": lead.source,
-            "interaction_types": [item.type for item in activities[:15]],
-            "trial_summary": [
+            "preferred_batch": lead.preferred_batch,
+            "email_purpose": _follow_up_purpose(lead, upcoming_trial, latest_trial),
+            "upcoming_trial": (
                 {
-                    "status": item.status,
-                    "outcome": item.outcome,
-                    "date": item.scheduled_date.isoformat(),
+                    "date": _friendly_date(upcoming_trial.scheduled_date),
+                    "time": upcoming_trial.scheduled_time,
+                    "batch": upcoming_trial.batch,
+                    "tutor": upcoming_trial.assigned_tutor,
                 }
-                for item in recent_trials
-            ],
+                if upcoming_trial
+                else None
+            ),
+            "latest_trial": (
+                {
+                    "date": _friendly_date(latest_trial.scheduled_date),
+                    "status": latest_trial.status,
+                    "attended": latest_trial.attendance,
+                    "outcome": latest_trial.outcome,
+                    "tutor_feedback": latest_trial.tutor_feedback,
+                    "parent_feedback": latest_trial.parent_feedback,
+                    "agreed_follow_up_date": (
+                        _friendly_date(latest_trial.follow_up_date)
+                        if latest_trial.follow_up_date
+                        else None
+                    ),
+                }
+                if latest_trial
+                else None
+            ),
+            "days_since_last_interaction": (
+                (today - last_contact).days if last_contact else None
+            ),
+            "sender_name": user.name,
+            "institute_name": organization.name if organization else None,
+            "tone": request.tone,
+            "tutor_instructions": request.instructions,
         }
         result = await self._invoke(
             org_id=org_id,
             feature="follow_up_draft",
-            system=(
-                "Write a concise, warm follow-up email for a tutoring CRM. Use only "
-                "provided facts; do not promise outcomes, invent interactions, or "
-                "include private contact details. Return only JSON with string fields "
-                "'subject' and 'body'."
-            ),
-            prompt=json.dumps(context, ensure_ascii=True),
+            system=_FOLLOW_UP_SYSTEM_PROMPT,
+            prompt=json.dumps(context, ensure_ascii=True, default=str),
         )
         subject, body = _parse_draft(result.text)
         now = datetime.now(timezone.utc)
@@ -578,6 +679,21 @@ class AIService:
                 update={
                     "subject": request.subject,
                     "body": request.body,
+                }
+            )
+        )
+
+    def reopen_draft(self, *, draft_id: str, org_id: str) -> AIDraftRecord:
+        """Return an approved (unsent) or failed draft to editable state."""
+        draft = self._store.get_ai_draft_for_org(draft_id=draft_id, org_id=org_id)
+        if draft.status not in {"approved", "failed"}:
+            raise ConflictError("Only an approved or failed email can be reopened for editing.")
+        return self._store.update_ai_draft(
+            draft.model_copy(
+                update={
+                    "status": "draft",
+                    "approved_by": None,
+                    "approved_at": None,
                 }
             )
         )
@@ -875,19 +991,14 @@ class AIService:
             )
             return response
 
-        intention, planned_tools, steps = _plan_agent_request(query)
+        intention, _planned_tools, steps = _plan_agent_request(query)
         result = await self.copilot(
             org_id=org_id,
             query=query,
             session_id=session_id,
         )
+        # Report only tools that actually ran this turn, never planned guesses.
         tools_used = list(result.filters.keys())
-        if not tools_used:
-            tools_used = [tool_name for tool_name in planned_tools if tool_name not in (
-                "get_student_attendance",
-                "get_student_performance",
-                "get_lead_score",
-            )][:1]
         response = AgentResponse(
             session_id=session_id,
             answer=result.answer,
@@ -914,11 +1025,34 @@ class AIService:
         session_id: str | None = None,
     ) -> CopilotResponse:
         tools = CRMToolFactory(store=self._store, org_id=org_id).create_tools()
+        today = datetime.now(timezone.utc).date()
+        organization = self._store.get_organization_by_id(org_id)
+        org_label = organization.name if organization is not None else "this institute"
+        week_start = today - timedelta(days=today.weekday())
+        context_line = (
+            f"Today is {today.strftime('%A')}, {today.isoformat()}. The current week "
+            f"runs {week_start.isoformat()} to {(week_start + timedelta(days=6)).isoformat()}. "
+            f"You are assisting staff of {org_label}. "
+            "Resolve relative dates (today, this week, last month) into explicit "
+            "YYYY-MM-DD tool arguments. "
+            "When the user names a student, lead, or batch, first resolve it to an id "
+            "with search_students, search_leads, or search_batches, then call the "
+            "detail tool. If a search returns several matches, list them briefly and "
+            "ask which one is meant. If a tool returns an error, correct the arguments "
+            "or explain what is missing instead of giving up. "
+            "Use get_dashboard_metrics for institute-wide KPIs and "
+            "get_lead_pipeline_counts for pipeline stage questions. "
+            "Use earlier turns of this conversation to resolve follow-ups such as "
+            "'what about her fees?'. "
+            "Format answers as short paragraphs or '- ' bullet lists; include concrete "
+            "numbers and dates from the tool results, and say plainly when no records match. "
+        )
 
         async def assistant_node(state: MessagesState):
             system = SystemMessage(
                 content=(
-                    "You are Mentora CRM Copilot. Use read-only tools for CRM questions "
+                    context_line
+                    + "You are Mentora CRM Copilot. Use read-only tools for CRM questions "
                     "and the explicit maintenance tools only when the authenticated user "
                     "requests due reminders, low-attendance alerts, or weekly summaries. "
                     "Never guess or claim to perform a write action. "
@@ -941,14 +1075,16 @@ class AIService:
                 org_id=org_id,
                 feature="crm_copilot",
                 system="",
-                messages=[system, *state["messages"]],
+                messages=[system, *_recent_history(state["messages"])],
                 tools=tools,
             )
             return {"messages": [result.message]}
 
         graph_builder = StateGraph(MessagesState)
         graph_builder.add_node("assistant", assistant_node)
-        graph_builder.add_node("tools", ToolNode(tools))
+        graph_builder.add_node(
+            "tools", ToolNode(tools, handle_tool_errors=_tool_error_message)
+        )
         graph_builder.add_edge(START, "assistant")
         graph_builder.add_conditional_edges("assistant", tools_condition)
         graph_builder.add_edge("tools", "assistant")
@@ -963,7 +1099,9 @@ class AIService:
                             "thread_id": f"{org_id}:{thread_id}",
                             "checkpoint_ns": "mentora-agent",
                         },
-                        "recursion_limit": 6,
+                        # Each tool round costs two graph steps; allow up to five rounds
+                        # so multi-step questions (resolve name -> read details) finish.
+                        "recursion_limit": 12,
                     },
                 ),
                 timeout=get_settings().ai_request_timeout_seconds * 4,
@@ -977,7 +1115,18 @@ class AIService:
                 "AI could not complete this request before the workflow timed out."
             ) from None
 
-        messages = state["messages"]
+        # The checkpointed state holds the whole session; only this turn's
+        # messages (after the latest user message) describe this answer.
+        all_messages = state["messages"]
+        turn_start = next(
+            (
+                index
+                for index in range(len(all_messages) - 1, -1, -1)
+                if isinstance(all_messages[index], HumanMessage)
+            ),
+            0,
+        )
+        messages = all_messages[turn_start:]
         answer = next(
             (
                 message.content
@@ -998,6 +1147,8 @@ class AIService:
             try:
                 result = json.loads(message.content)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(result, dict) or "error" in result:
                 continue
             tool_name = message.name or "approved_tool"
             filters[tool_name] = result.get("filters", {})
@@ -1052,6 +1203,78 @@ class AIService:
             filters=filters,
             supporting_records=supporting_records,
         )
+
+
+_FOLLOW_UP_SYSTEM_PROMPT = """You write follow-up emails for a tutoring institute.
+The email goes to the PARENT named in recipient_parent_name, about their child
+(student_name). Return only JSON: {"subject": "...", "body": "..."}.
+
+Rules:
+- Greet the parent by name (for example "Dear Mrs. Nair," or "Hi Meera,"); never
+  greet the student. Refer to the student in the third person by first name.
+- Achieve email_purpose with exactly one clear, low-pressure next step.
+- Use only the facts provided. Never invent dates, times, fees, results, or past
+  conversations. If a detail is missing, leave it out; never use placeholders
+  such as [Name] or [Date].
+- Never mention internal CRM details: pipeline stage names, lead scores, how the
+  family found the institute (lead source), or internal notes word-for-word. Trial
+  feedback may be paraphrased positively and briefly; do not list weaknesses.
+- Write dates as given (e.g. "Thursday, 10 December"), never as YYYY-MM-DD.
+- Follow tutor_instructions when provided, unless they conflict with these rules.
+- Tone: "warm" = friendly and personal; "professional" = courteous and formal;
+  "brief" = under 80 words. Otherwise keep the body 90-160 words.
+- Plain text only (no Markdown), short paragraphs separated by blank lines.
+- Sign off with sender_name and, if provided, institute_name on separate lines.
+- The subject is specific and under 70 characters and names the student.
+"""
+
+
+def _friendly_date(value: date) -> str:
+    """Render a date the way a person writes it, e.g. 'Thursday, 10 December 2026'."""
+    return f"{value.strftime('%A')}, {value.day} {value.strftime('%B %Y')}"
+
+
+def _follow_up_purpose(lead: LeadRecord, upcoming_trial, latest_trial) -> str:
+    """Decide what this follow-up should achieve from the lead's real situation."""
+    if lead.stage == "Enrolled":
+        return (
+            "Welcome the family now that the student has joined, confirm that the "
+            "regular class schedule will follow, and invite any questions."
+        )
+    if lead.stage == "Lost":
+        return (
+            "A gentle, no-pressure check-in that leaves the door open if they want "
+            "to restart classes later. Do not ask why they left."
+        )
+    if upcoming_trial is not None:
+        return (
+            "A friendly reminder confirming the upcoming trial class details and "
+            "asking them to reply if the time no longer works."
+        )
+    if latest_trial is not None:
+        if latest_trial.status == "No-show" or latest_trial.attendance is False:
+            return (
+                "The student could not attend the trial class. Kindly offer to "
+                "reschedule it at a convenient time, without blame."
+            )
+        if latest_trial.status == "Cancelled":
+            return "Offer a new time for the trial class that was cancelled."
+        if latest_trial.outcome == "not_interested":
+            return (
+                "Thank them for trying the trial class and leave the door open, "
+                "without pushing for enrollment."
+            )
+        return (
+            "Thank them for attending the trial class, share a brief positive "
+            "observation if trial feedback is available, and invite them to "
+            "confirm enrollment or ask questions."
+        )
+    if lead.stage == "Qualified":
+        return "Invite them to book a free trial class so the student can experience a session."
+    return (
+        "Thank the parent for their interest in tutoring, and invite them to a short "
+        "call or a free trial class to understand the student's needs."
+    )
 
 
 def _parse_draft(text: str) -> tuple[str, str]:

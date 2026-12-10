@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react'
 import { useAuth } from '../context/AuthContext'
 
+const TIMEZONES =
+  typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : []
+const COMMON_CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'AUD', 'CAD']
+
 export function OrganizationSettingsPage() {
   const { organization, updateOrganizationSettings } = useAuth()
 
@@ -33,7 +37,7 @@ export function OrganizationSettingsPage() {
     try {
       await updateOrganizationSettings({
         name,
-        timezone,
+        timezone: timezone.trim(),
         currency,
         contact_email: contactEmail || null,
         phone: phone || null,
@@ -99,26 +103,39 @@ export function OrganizationSettingsPage() {
               id="timezone"
               type="text"
               required
+              list="timezone-options"
               value={timezone}
               onChange={(e) => setTimezone(e.target.value)}
+              placeholder="Asia/Kolkata"
               className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
             />
+            <datalist id="timezone-options">
+              {['UTC', ...TIMEZONES].map((zone) => (
+                <option key={zone} value={zone} />
+              ))}
+            </datalist>
+            <p className="mt-1 text-xs text-slate-500">
+              Used for reminder times and date-based reports.
+            </p>
           </div>
 
           <div>
             <label htmlFor="currency" className="block text-sm font-medium text-slate-700">
               Currency
             </label>
-            <input
+            <select
               id="currency"
-              type="text"
               required
-              minLength={3}
-              maxLength={10}
               value={currency}
               onChange={(e) => setCurrency(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-            />
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+            >
+              {[...new Set([currency, ...COMMON_CURRENCIES])].filter(Boolean).map((code) => (
+                <option key={code} value={code}>
+                  {code}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 

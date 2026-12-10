@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
+import { AuthShell } from '../components/AuthShell'
 
 export function RegisterPage() {
   const { register, isAuthenticated } = useAuth()
@@ -39,7 +40,7 @@ export function RegisterPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+    <AuthShell>
       <div className="w-full max-w-md rounded-2xl bg-white p-8 shadow-sm border border-slate-200 space-y-6">
         <div className="space-y-1 text-center">
           <h1 className="text-2xl font-bold text-slate-900">Create your Mentora account</h1>
@@ -137,6 +138,6 @@ export function RegisterPage() {
           </Link>
         </p>
       </div>
-    </div>
+    </AuthShell>
   )
 }

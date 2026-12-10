@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
-import { apiRequest } from '../lib/api'
+import { apiRequest, setUnauthorizedHandler } from '../lib/api'
 
 const TOKEN_STORAGE_KEY = 'mentora_access_token'
 const AuthContext = createContext(null)
@@ -18,6 +18,13 @@ export function AuthProvider({ children }) {
     setUser(null)
     setOrganization(null)
   }, [])
+
+  // An expired or revoked token on any request ends the session, so protected
+  // routes redirect to login instead of every page showing request errors.
+  useEffect(() => {
+    setUnauthorizedHandler(clearSession)
+    return () => setUnauthorizedHandler(null)
+  }, [clearSession])
 
   const saveSession = useCallback((authData) => {
     localStorage.setItem(TOKEN_STORAGE_KEY, authData.access_token)

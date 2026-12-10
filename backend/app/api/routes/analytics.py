@@ -21,7 +21,7 @@ def _validate_date_range(from_date: date | None, to_date: date | None) -> None:
 
 
 @router.get("/dashboard", response_model=DashboardAnalytics)
-async def dashboard_analytics(
+def dashboard_analytics(
     from_date: date | None = Query(default=None),
     to_date: date | None = Query(default=None),
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -35,7 +35,7 @@ async def dashboard_analytics(
 
 
 @router.get("/reports/{report_type}", response_model=AnalyticsReport)
-async def analytics_report(
+def analytics_report(
     report_type: AnalyticsReportType,
     from_date: date | None = Query(default=None),
     to_date: date | None = Query(default=None),
@@ -57,7 +57,7 @@ async def analytics_report(
 
 
 @router.get("/reports/{report_type}/csv")
-async def export_analytics_report(
+def export_analytics_report(
     report_type: AnalyticsReportType,
     from_date: date | None = Query(default=None),
     to_date: date | None = Query(default=None),

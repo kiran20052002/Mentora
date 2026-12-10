@@ -1,25 +1,53 @@
+import { lazy, Suspense } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AppLayout } from './components/AppLayout'
-import { AcademicsPage } from './pages/AcademicsPage'
-import { AIAssistantPage } from './pages/AIAssistantPage'
-import { AttendancePage } from './pages/AttendancePage'
-import { BatchesPage } from './pages/BatchesPage'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { AuthProvider } from './context/AuthContext'
-import { ContactDetailPage } from './pages/ContactDetailPage'
-import { ContactsPage } from './pages/ContactsPage'
-import { DashboardPage } from './pages/DashboardPage'
-import { FeesPage } from './pages/FeesPage'
-import { LeadDetailPage } from './pages/LeadDetailPage'
-import { LeadsPage } from './pages/LeadsPage'
 import { LoginPage } from './pages/LoginPage'
-import { OrganizationSettingsPage } from './pages/OrganizationSettingsPage'
-import { NotificationsPage } from './pages/NotificationsPage'
-import { PipelinePage } from './pages/PipelinePage'
 import { RegisterPage } from './pages/RegisterPage'
-import { ReportsPage } from './pages/ReportsPage'
-import { StudentsPage } from './pages/StudentsPage'
-import { TrialsPage } from './pages/TrialsPage'
+
+// Pages behind login are split into their own chunks so the first load
+// (login/register) stays small and each page downloads only when visited.
+function lazyPage(loader, exportName) {
+  const Page = lazy(() => loader().then((module) => ({ default: module[exportName] })))
+  // A boundary per page keeps the app layout (sidebar, header) on screen
+  // while the page chunk loads.
+  return function LazyPage(props) {
+    return (
+      <Suspense fallback={<PageFallback />}>
+        <Page {...props} />
+      </Suspense>
+    )
+  }
+}
+
+const AcademicsPage = lazyPage(() => import('./pages/AcademicsPage'), 'AcademicsPage')
+const AIAssistantPage = lazyPage(() => import('./pages/AIAssistantPage'), 'AIAssistantPage')
+const AttendancePage = lazyPage(() => import('./pages/AttendancePage'), 'AttendancePage')
+const BatchesPage = lazyPage(() => import('./pages/BatchesPage'), 'BatchesPage')
+const ContactDetailPage = lazyPage(() => import('./pages/ContactDetailPage'), 'ContactDetailPage')
+const ContactsPage = lazyPage(() => import('./pages/ContactsPage'), 'ContactsPage')
+const DashboardPage = lazyPage(() => import('./pages/DashboardPage'), 'DashboardPage')
+const FeesPage = lazyPage(() => import('./pages/FeesPage'), 'FeesPage')
+const LeadDetailPage = lazyPage(() => import('./pages/LeadDetailPage'), 'LeadDetailPage')
+const LeadsPage = lazyPage(() => import('./pages/LeadsPage'), 'LeadsPage')
+const NotificationsPage = lazyPage(() => import('./pages/NotificationsPage'), 'NotificationsPage')
+const OrganizationSettingsPage = lazyPage(
+  () => import('./pages/OrganizationSettingsPage'),
+  'OrganizationSettingsPage'
+)
+const PipelinePage = lazyPage(() => import('./pages/PipelinePage'), 'PipelinePage')
+const ReportsPage = lazyPage(() => import('./pages/ReportsPage'), 'ReportsPage')
+const StudentsPage = lazyPage(() => import('./pages/StudentsPage'), 'StudentsPage')
+const TrialsPage = lazyPage(() => import('./pages/TrialsPage'), 'TrialsPage')
+
+function PageFallback() {
+  return (
+    <div className="flex items-center justify-center py-16">
+      <p className="text-sm font-medium text-slate-600">Loading...</p>
+    </div>
+  )
+}
 
 function App() {
   return (
@@ -30,8 +58,9 @@ function App() {
           <Route path="/register" element={<RegisterPage />} />
 
           <Route element={<ProtectedRoute />}>
+            {/* The agent opens as its own full-screen workspace, outside the app shell. */}
+            <Route path="/ai" element={<AIAssistantPage />} />
             <Route element={<AppLayout />}>
-              <Route path="/ai" element={<AIAssistantPage />} />
               <Route path="/dashboard" element={<DashboardPage />} />
               <Route path="/contacts" element={<ContactsPage />} />
               <Route path="/contacts/:contactId" element={<ContactDetailPage />} />

@@ -15,7 +15,7 @@ router = APIRouter(prefix="/batches", tags=["batches"])
 
 
 @router.get("", response_model=list[BatchPublic])
-async def list_batches(
+def list_batches(
     search: str | None = Query(default=None),
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> list[BatchPublic]:
@@ -23,7 +23,7 @@ async def list_batches(
 
 
 @router.post("", response_model=BatchPublic, status_code=status.HTTP_201_CREATED)
-async def create_batch(
+def create_batch(
     payload: BatchCreateRequest,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> BatchPublic:
@@ -31,7 +31,7 @@ async def create_batch(
 
 
 @router.get("/{batch_id}", response_model=BatchPublic)
-async def get_batch(
+def get_batch(
     batch_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> BatchPublic:
@@ -39,7 +39,7 @@ async def get_batch(
 
 
 @router.patch("/{batch_id}", response_model=BatchPublic)
-async def update_batch(
+def update_batch(
     batch_id: str,
     payload: BatchUpdateRequest,
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -48,7 +48,7 @@ async def update_batch(
 
 
 @router.delete("/{batch_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_batch(
+def delete_batch(
     batch_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> Response:
@@ -57,7 +57,7 @@ async def delete_batch(
 
 
 @router.get("/{batch_id}/students", response_model=list[StudentPublic])
-async def list_batch_students(
+def list_batch_students(
     batch_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> list[StudentPublic]:
@@ -65,7 +65,7 @@ async def list_batch_students(
 
 
 @router.post("/{batch_id}/students", response_model=BatchPublic)
-async def assign_student(
+def assign_student(
     batch_id: str,
     payload: BatchStudentAssignmentRequest,
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -76,7 +76,7 @@ async def assign_student(
 
 
 @router.delete("/{batch_id}/students/{student_id}", response_model=BatchPublic)
-async def remove_student(
+def remove_student(
     batch_id: str,
     student_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),

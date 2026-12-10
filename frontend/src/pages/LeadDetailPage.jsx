@@ -1,17 +1,31 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
-import { AIEmailDraft } from '../components/AIEmailDraft'
+import { Link, useNavigate, useParams } from 'react-router-dom'
+import { FollowUpEmailPanel } from '../components/FollowUpEmailPanel'
 import { AIFormattedText } from '../components/AIFormattedText'
 import { ActivityTimeline } from '../components/ActivityTimeline'
 import { StageBadge } from '../components/StageBadge'
 import { useAuth } from '../context/AuthContext'
 import { apiRequest } from '../lib/api'
+import { stageOptionsFor } from '../lib/leadStages'
 
-const STAGES = ['Inquiry', 'Qualified', 'Trial', 'Enrolled', 'Lost']
+const SOURCES = [
+  { value: 'website', label: 'Website' },
+  { value: 'referral', label: 'Referral' },
+  { value: 'walk_in', label: 'Walk-in' },
+  { value: 'social_media', label: 'Social Media' },
+  { value: 'phone', label: 'Phone' },
+  { value: 'other', label: 'Other' },
+]
+const CONVERTIBLE_STAGES = ['Qualified', 'Trial', 'Enrolled']
 
 export function LeadDetailPage() {
   const { leadId } = useParams()
   const { token } = useAuth()
+  const navigate = useNavigate()
+  const [editing, setEditing] = useState(false)
+  const [editForm, setEditForm] = useState(null)
+  const [savingEdit, setSavingEdit] = useState(false)
+  const [deleting, setDeleting] = useState(false)
 
   const [lead, setLead] = useState(null)
   const [activities, setActivities] = useState([])
@@ -82,6 +96,67 @@ export function LeadDetailPage() {
       setError(err.message || 'Failed to transition stage.')
     } finally {
       setTransitioning(false)
+    }
+  }
+
+  const startEditing = () => {
+    setEditForm({
+      student_name: lead.student_name,
+      grade: lead.grade,
+      subject: lead.subject,
+      source: lead.source,
+      preferred_batch: lead.preferred_batch || '',
+      notes: lead.notes || '',
+    })
+    setError('')
+    setEditing(true)
+  }
+
+  const setEditField = (event) =>
+    setEditForm((current) => ({ ...current, [event.target.name]: event.target.value }))
+
+  const handleSaveEdit = async (event) => {
+    event.preventDefault()
+    setSavingEdit(true)
+    setError('')
+    try {
+      const updated = await apiRequest(`/leads/${lead.id}`, {
+        method: 'PATCH',
+        token,
+        body: {
+          student_name: editForm.student_name.trim(),
+          grade: editForm.grade.trim(),
+          subject: editForm.subject.trim(),
+          source: editForm.source,
+          preferred_batch: editForm.preferred_batch.trim() || null,
+          notes: editForm.notes.trim() || null,
+        },
+      })
+      setLead(updated)
+      setEditing(false)
+    } catch (err) {
+      setError(err.message || 'Failed to save lead.')
+    } finally {
+      setSavingEdit(false)
+    }
+  }
+
+  const handleDelete = async () => {
+    if (
+      !window.confirm(
+        `Delete the inquiry for ${lead.student_name}? Its activity history will be removed. This cannot be undone.`
+      )
+    ) {
+      return
+    }
+    setDeleting(true)
+    setError('')
+    try {
+      await apiRequest(`/leads/${lead.id}`, { method: 'DELETE', token })
+      navigate('/leads', { replace: true })
+    } catch (err) {
+      setError(err.message || 'Failed to delete lead.')
+      setDeleting(false)
     }
   }
 
@@ -178,21 +253,6 @@ export function LeadDetailPage() {
     }
   }
 
-  const handleFollowUpDraft = async () => {
-    setScoreBusy(true)
-    setError('')
-    try {
-      setEmailDraft(await apiRequest(`/ai/leads/${leadId}/follow-up/drafts`, {
-        method: 'POST',
-        token,
-      }))
-    } catch (err) {
-      setError(err.message || 'Failed to create a follow-up draft.')
-    } finally {
-      setScoreBusy(false)
-    }
-  }
-
   if (loading) {
     return <p className="text-sm text-slate-500">Loading lead...</p>
   }
@@ -225,7 +285,93 @@ export function LeadDetailPage() {
             {lead.grade} · {lead.subject} · Source: {lead.source.replace('_', ' ')}
           </p>
         </div>
+        <div className="flex flex-wrap gap-2">
+          <Link
+            to={`/trials?lead_id=${lead.id}`}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Trials
+          </Link>
+          <button
+            type="button"
+            onClick={editing ? () => setEditing(false) : startEditing}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            {editing ? 'Cancel edit' : 'Edit lead'}
+          </button>
+          {lead.student_id ? null : (
+            <button
+              type="button"
+              onClick={handleDelete}
+              disabled={deleting}
+              className="rounded-lg border border-red-200 bg-white px-3 py-1.5 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 cursor-pointer"
+            >
+              {deleting ? 'Deleting...' : 'Delete'}
+            </button>
+          )}
+        </div>
       </div>
+
+      {editing && editForm ? (
+        <form
+          onSubmit={handleSaveEdit}
+          className="rounded-2xl bg-white p-6 shadow-sm border border-slate-200 space-y-4"
+        >
+          <h2 className="text-lg font-semibold text-slate-900">Edit lead</h2>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {[
+              ['student_name', 'Student name', true],
+              ['grade', 'Grade', true],
+              ['subject', 'Subject', true],
+              ['preferred_batch', 'Preferred batch (optional)', false],
+            ].map(([name, label, required]) => (
+              <label key={name} className="block text-sm font-medium text-slate-700">
+                {label}
+                <input
+                  name={name}
+                  required={required}
+                  minLength={name === 'student_name' ? 2 : undefined}
+                  value={editForm[name]}
+                  onChange={setEditField}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </label>
+            ))}
+            <label className="block text-sm font-medium text-slate-700">
+              Inquiry source
+              <select
+                name="source"
+                value={editForm.source}
+                onChange={setEditField}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                {SOURCES.map((s) => (
+                  <option key={s.value} value={s.value}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <label className="block text-sm font-medium text-slate-700">
+            Notes
+            <textarea
+              name="notes"
+              rows={2}
+              value={editForm.notes}
+              onChange={setEditField}
+              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+          </label>
+          <button
+            type="submit"
+            disabled={savingEdit}
+            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
+          >
+            {savingEdit ? 'Saving...' : 'Save changes'}
+          </button>
+        </form>
+      ) : null}
 
       {error ? (
         <div role="alert" className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
@@ -284,7 +430,7 @@ export function LeadDetailPage() {
                 onChange={(e) => setTargetStage(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
               >
-                {STAGES.map((st) => (
+                {stageOptionsFor(lead.stage).map((st) => (
                   <option key={st} value={st}>
                     {st}
                   </option>
@@ -423,15 +569,28 @@ export function LeadDetailPage() {
             <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
               Enrollment
             </h2>
-            {convertedStudent ? (
+            {convertedStudent || lead.student_id ? (
               <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800 space-y-1">
                 <p className="font-semibold">
-                  Enrolled as Active student ({convertedStudent.student_name})
+                  Enrolled as a student
+                  {convertedStudent ? ` (${convertedStudent.student_name})` : ''}
                 </p>
-                <Link to="/students" className="font-semibold underline">
-                  View in Students
-                </Link>
+                <div className="flex gap-3">
+                  <Link to="/students" className="font-semibold underline">
+                    View in Students
+                  </Link>
+                  <Link
+                    to={`/students/${convertedStudent?.id || lead.student_id}/fees`}
+                    className="font-semibold underline"
+                  >
+                    Fees
+                  </Link>
+                </div>
               </div>
+            ) : !CONVERTIBLE_STAGES.includes(lead.stage) ? (
+              <p className="text-xs text-slate-500">
+                Move this lead to Qualified or Trial before enrolling the student.
+              </p>
             ) : (
               <button
                 type="button"
@@ -451,24 +610,13 @@ export function LeadDetailPage() {
             onAddActivity={handleAddActivity}
             loading={false}
           />
-          <div className="mt-6 space-y-3">
-            <button
-              type="button"
-              onClick={handleFollowUpDraft}
-              disabled={scoreBusy}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
-            >
-              Draft follow-up email
-            </button>
-            {emailDraft ? (
-              <AIEmailDraft
-                key={emailDraft.id}
-                draft={emailDraft}
-                token={token}
-                onChange={setEmailDraft}
-                onError={setError}
-              />
-            ) : null}
+          <div className="mt-6">
+            <FollowUpEmailPanel
+              leadId={lead.id}
+              token={token}
+              draft={emailDraft}
+              onDraftChange={setEmailDraft}
+            />
           </div>
         </div>
       </div>

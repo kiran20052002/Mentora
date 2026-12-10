@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { apiRequest } from '../lib/api'
+import { localDateString } from '../lib/format'
 
 export function AttendancePage() {
   const { token } = useAuth()
@@ -14,13 +15,14 @@ export function AttendancePage() {
   const [sessionRecords, setSessionRecords] = useState([])
   const [selectedSessionId, setSelectedSessionId] = useState('')
   const [summary, setSummary] = useState(null)
-  const [sessionDate, setSessionDate] = useState(new Date().toISOString().slice(0, 10))
+  const [sessionDate, setSessionDate] = useState(() => localDateString())
   const [topic, setTopic] = useState('')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [markingIds, setMarkingIds] = useState([])
 
   const loadBatches = useCallback(async () => {
     try {
@@ -106,24 +108,60 @@ export function AttendancePage() {
     }
   }
 
+  const saveMark = async (studentId, status) => {
+    const existing = sessionRecords.find((entry) => entry.student_id === studentId)
+    const saved = await apiRequest(
+      existing
+        ? `/attendance/sessions/${selectedSessionId}/records/${studentId}`
+        : `/attendance/sessions/${selectedSessionId}/records`,
+      {
+        method: existing ? 'PATCH' : 'POST',
+        token,
+        body: existing ? { status } : { student_id: studentId, status },
+      }
+    )
+    // Show the mark immediately instead of waiting for a full reload.
+    setSessionRecords((current) => [
+      ...current.filter((entry) => entry.student_id !== studentId),
+      saved,
+    ])
+  }
+
+  const refreshAfterMarking = () =>
+    Promise.all([loadSessions(), loadHistory(), loadSessionRecords()]).catch((err) =>
+      setError(err.message || 'Failed to refresh attendance.')
+    )
+
   const markAttendance = async (studentId, status) => {
-    if (!selectedSessionId) return
+    if (!selectedSessionId || markingIds.includes(studentId)) return
     setError('')
+    setMarkingIds((current) => [...current, studentId])
     try {
-      const existing = sessionRecords.find((entry) => entry.student_id === studentId)
-      await apiRequest(
-        existing
-          ? `/attendance/sessions/${selectedSessionId}/records/${studentId}`
-          : `/attendance/sessions/${selectedSessionId}/records`,
-        {
-          method: existing ? 'PATCH' : 'POST',
-          token,
-          body: existing ? { status } : { student_id: studentId, status },
-        }
-      )
-      await Promise.all([loadSessions(), loadHistory(), loadSessionRecords()])
+      await saveMark(studentId, status)
+      await refreshAfterMarking()
     } catch (err) {
       setError(err.message || 'Failed to record attendance.')
+    } finally {
+      setMarkingIds((current) => current.filter((id) => id !== studentId))
+    }
+  }
+
+  const markRemainingPresent = async () => {
+    const unmarked = students.filter(
+      (student) => !sessionRecords.some((entry) => entry.student_id === student.id)
+    )
+    if (!selectedSessionId || unmarked.length === 0) return
+    setError('')
+    setBusy(true)
+    try {
+      for (const student of unmarked) {
+        await saveMark(student.id, 'Present')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to record attendance.')
+    } finally {
+      await refreshAfterMarking()
+      setBusy(false)
     }
   }
 
@@ -166,6 +204,22 @@ export function AttendancePage() {
           </select>
         </label>
 
+        {selectedSessionId && students.length > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-600">
+            <span>
+              {Object.keys(currentSessionMarks).length} of {students.length} students marked
+            </span>
+            <button
+              type="button"
+              onClick={markRemainingPresent}
+              disabled={busy || Object.keys(currentSessionMarks).length >= students.length}
+              className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+            >
+              Mark remaining present
+            </button>
+          </div>
+        ) : null}
+
         {selectedSessionId ? (
           <div className="divide-y divide-slate-100">
             {students.map((student) => (
@@ -176,7 +230,7 @@ export function AttendancePage() {
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {['Present', 'Absent', 'Late'].map((status) => (
-                    <button key={status} type="button" onClick={() => markAttendance(student.id, status)} className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${currentSessionMarks[student.id] === status ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : 'border-slate-300 text-slate-700 hover:bg-slate-50'}`}>{status}</button>
+                    <button key={status} type="button" disabled={busy || markingIds.includes(student.id)} onClick={() => markAttendance(student.id, status)} className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${currentSessionMarks[student.id] === status ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : 'border-slate-300 text-slate-700 hover:bg-slate-50'}`}>{status}</button>
                   ))}
                 </div>
               </div>
@@ -205,7 +259,7 @@ export function AttendancePage() {
         ) : null}
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="text-xs font-medium text-slate-600">Filter batch
-            <select value={batchId} onChange={(event) => setBatchId(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"><option value="">All batches</option>{batches.map((batch) => <option key={batch.id} value={batch.id}>{batch.name}</option>)}</select>
+            <select value={batchId} onChange={(event) => { setBatchId(event.target.value); setSelectedSessionId('') }} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"><option value="">All batches</option>{batches.map((batch) => <option key={batch.id} value={batch.id}>{batch.name}</option>)}</select>
           </label>
           <label className="text-xs font-medium text-slate-600">From
             <input type="date" value={fromDate} onChange={(event) => setFromDate(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />

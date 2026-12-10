@@ -2,11 +2,12 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { apiRequest, downloadPaymentReceipt } from '../lib/api'
-
-const today = new Date().toISOString().slice(0, 10)
+import { formatMoney, localDateString } from '../lib/format'
 
 export function FeesPage() {
-  const { token } = useAuth()
+  const { token, organization } = useAuth()
+  const currency = organization?.settings?.currency || 'INR'
+  const money = (value) => formatMoney(value, currency)
   const { studentId: routeStudentId } = useParams()
   const [searchParams] = useSearchParams()
   const scopedStudentId = routeStudentId || searchParams.get('student_id') || ''
@@ -20,19 +21,24 @@ export function FeesPage() {
   const [paymentForm, setPaymentForm] = useState({
     amount: '',
     method: 'Cash',
-    payment_date: today,
+    payment_date: localDateString(),
     installment_id: '',
   })
   const [filters, setFilters] = useState({ from_date: '', to_date: '', method: '', status: '' })
   const [reversalReasons, setReversalReasons] = useState({})
+  const [feeStatusFilter, setFeeStatusFilter] = useState('')
+  const [summary, setSummary] = useState(null)
+  const [notice, setNotice] = useState('')
+  const [emailingId, setEmailingId] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
   const feeQuery = useMemo(() => {
     const params = new URLSearchParams()
     if (scopedStudentId) params.set('student_id', scopedStudentId)
+    if (feeStatusFilter) params.set('status', feeStatusFilter)
     return params.toString()
-  }, [scopedStudentId])
+  }, [scopedStudentId, feeStatusFilter])
 
   const paymentQuery = useMemo(() => {
     const params = new URLSearchParams()
@@ -83,6 +89,22 @@ export function FeesPage() {
     }
   }, [paymentQuery, token])
 
+  useEffect(() => {
+    // Organization-wide totals (not shown on a single student's fee page).
+    if (scopedStudentId) return undefined
+    let active = true
+    apiRequest('/fees/summary', { token })
+      .then((data) => {
+        if (active) setSummary(data)
+      })
+      .catch(() => {
+        // Non-fatal: the fee table still loads.
+      })
+    return () => {
+      active = false
+    }
+  }, [fees, scopedStudentId, token])
+
   const refreshFees = async () => {
     const data = await apiRequest(`/fees${feeQuery ? `?${feeQuery}` : ''}`, { token })
     setFees(data)
@@ -94,9 +116,18 @@ export function FeesPage() {
   }
 
   const selectedFee = fees.find((fee) => fee.id === selectedFeeId)
+  const installmentTotal = installments.reduce((sum, item) => sum + Number(item.amount || 0), 0)
+  const installmentMismatch =
+    feeType === 'installments' &&
+    feeForm.amount !== '' &&
+    Math.abs(installmentTotal - Number(feeForm.amount)) > 0.005
 
   const createFee = async (event) => {
     event.preventDefault()
+    if (installmentMismatch) {
+      setError('Installment amounts must add up to the total fee amount.')
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -152,6 +183,13 @@ export function FeesPage() {
   const reversePayment = async (payment) => {
     const reason = reversalReasons[payment.id]?.trim()
     if (!reason) return
+    if (
+      !window.confirm(
+        `Reverse payment ${payment.receipt_number} of ${money(payment.amount)}? A reversal record will be added and the fee balance restored.`
+      )
+    ) {
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -166,6 +204,27 @@ export function FeesPage() {
       setError(err.message || 'Failed to reverse payment.')
     } finally {
       setBusy(false)
+    }
+  }
+
+  const emailReceipt = async (payment) => {
+    setError('')
+    setNotice('')
+    setEmailingId(payment.id)
+    try {
+      const delivery = await apiRequest(`/payments/${payment.id}/receipt/email`, {
+        method: 'POST',
+        token,
+      })
+      setNotice(
+        delivery.status === 'failed'
+          ? `Receipt email to ${delivery.recipient} failed. Check the SMTP settings and try again.`
+          : `Receipt for ${payment.receipt_number} ${delivery.status === 'sent' ? 'sent' : 'queued'} to ${delivery.recipient}.`
+      )
+    } catch (err) {
+      setError(err.message || 'Failed to email receipt.')
+    } finally {
+      setEmailingId('')
     }
   }
 
@@ -196,6 +255,24 @@ export function FeesPage() {
       {error ? (
         <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           {error}
+        </div>
+      ) : null}
+      {notice ? (
+        <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+          {notice}
+        </div>
+      ) : null}
+
+      {summary && !scopedStudentId ? (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <p className="text-sm font-medium text-slate-500">Collected</p>
+            <p className="mt-1 text-2xl font-bold text-emerald-700">{money(summary.collected_revenue)}</p>
+          </article>
+          <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <p className="text-sm font-medium text-slate-500">Outstanding</p>
+            <p className="mt-1 text-2xl font-bold text-amber-700">{money(summary.outstanding_fees)}</p>
+          </article>
         </div>
       ) : null}
 
@@ -235,16 +312,32 @@ export function FeesPage() {
                 <button type="button" disabled={installments.length === 1} onClick={() => setInstallments((current) => current.filter((_, itemIndex) => itemIndex !== index))} className="self-end rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40">Remove</button>
               </div>
             ))}
-            <button type="button" onClick={() => setInstallments((current) => [...current, { due_date: '', amount: '' }])} className="rounded-lg border border-indigo-200 px-3 py-2 text-sm font-semibold text-indigo-700">Add installment</button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" onClick={() => setInstallments((current) => [...current, { due_date: '', amount: '' }])} className="rounded-lg border border-indigo-200 px-3 py-2 text-sm font-semibold text-indigo-700">Add installment</button>
+              <span className={`text-sm ${installmentMismatch ? 'font-semibold text-red-700' : 'text-slate-600'}`}>
+                Installments total {money(installmentTotal)}
+                {feeForm.amount !== '' ? ` of ${money(feeForm.amount)}` : ''}
+              </span>
+            </div>
           </div>
         ) : null}
-        <button disabled={busy || students.length === 0} className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{busy ? 'Saving...' : 'Create fee'}</button>
+        <button disabled={busy || students.length === 0 || installmentMismatch} className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{busy ? 'Saving...' : 'Create fee'}</button>
       </form>
 
       <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div>
-          <h2 className="text-lg font-semibold">Fee records</h2>
-          {scopedStudentId ? <Link to="/fees" className="text-sm text-indigo-700 hover:underline">View all students' fees</Link> : null}
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold">Fee records</h2>
+            {scopedStudentId ? <Link to="/fees" className="text-sm text-indigo-700 hover:underline">View all students' fees</Link> : null}
+          </div>
+          <label className="text-sm text-slate-700">Status
+            <select value={feeStatusFilter} onChange={(event) => setFeeStatusFilter(event.target.value)} className="ml-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm">
+              <option value="">All</option>
+              <option value="unpaid">Unpaid</option>
+              <option value="partial">Partially paid</option>
+              <option value="paid">Paid</option>
+            </select>
+          </label>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
@@ -254,11 +347,11 @@ export function FeesPage() {
                 <tr key={fee.id}>
                   <td className="px-3 py-3"><Link to={`/students/${fee.student_id}/fees`} className="font-medium text-indigo-700 hover:underline">{fee.student_name}</Link><div className="text-slate-500">{fee.title}</div></td>
                   <td className="px-3 py-3">{fee.fee_type === 'one_time' ? 'One-time' : 'Installments'}</td>
-                  <td className="px-3 py-3">{fee.amount.toFixed(2)}</td>
-                  <td className="px-3 py-3">{fee.total_paid.toFixed(2)}</td>
-                  <td className="px-3 py-3">{fee.outstanding_amount.toFixed(2)}</td>
+                  <td className="px-3 py-3">{money(fee.amount)}</td>
+                  <td className="px-3 py-3">{money(fee.total_paid)}</td>
+                  <td className="px-3 py-3">{money(fee.outstanding_amount)}</td>
                   <td className="px-3 py-3 capitalize">{fee.status}</td>
-                  <td className="px-3 py-3"><button type="button" onClick={() => setSelectedFeeId(fee.id)} className="font-semibold text-indigo-700 hover:underline">View / record</button></td>
+                  <td className="px-3 py-3"><button type="button" onClick={() => { setSelectedFeeId(fee.id); setPaymentForm((current) => ({ ...current, amount: '', installment_id: '' })) }} className={`font-semibold hover:underline ${fee.id === selectedFeeId ? 'text-slate-900' : 'text-indigo-700'}`}>{fee.id === selectedFeeId ? 'Selected' : 'View / record'}</button></td>
                 </tr>
               ))}
               {fees.length === 0 ? <tr><td colSpan="7" className="px-3 py-6 text-center text-slate-500">No fees recorded yet.</td></tr> : null}
@@ -271,13 +364,13 @@ export function FeesPage() {
         <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div>
             <h2 className="text-lg font-semibold">Record a payment · {selectedFee.title}</h2>
-            <p className="text-sm text-slate-600">{selectedFee.student_name} · Outstanding {selectedFee.outstanding_amount.toFixed(2)}</p>
+            <p className="text-sm text-slate-600">{selectedFee.student_name} · Outstanding {money(selectedFee.outstanding_amount)}</p>
           </div>
           {selectedFee.installments.length > 1 ? (
             <div className="overflow-x-auto rounded-lg border border-slate-200">
               <table className="w-full text-left text-sm">
                 <thead className="bg-slate-50 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Due date</th><th className="px-3 py-2">Amount</th><th className="px-3 py-2">Paid</th><th className="px-3 py-2">Balance</th></tr></thead>
-                <tbody className="divide-y divide-slate-100">{selectedFee.installments.map((item) => <tr key={item.id}><td className="px-3 py-2">{item.due_date}</td><td className="px-3 py-2">{item.amount.toFixed(2)}</td><td className="px-3 py-2">{item.paid_amount.toFixed(2)}</td><td className="px-3 py-2">{item.outstanding_amount.toFixed(2)}</td></tr>)}</tbody>
+                <tbody className="divide-y divide-slate-100">{selectedFee.installments.map((item) => <tr key={item.id}><td className="px-3 py-2">{item.due_date}</td><td className="px-3 py-2">{money(item.amount)}</td><td className="px-3 py-2">{money(item.paid_amount)}</td><td className="px-3 py-2">{money(item.outstanding_amount)}</td></tr>)}</tbody>
               </table>
             </div>
           ) : null}
@@ -289,7 +382,7 @@ export function FeesPage() {
               <label className="text-sm font-medium text-slate-700">Installment
                 <select required value={selectedFee.installments.some((item) => item.id === paymentForm.installment_id) ? paymentForm.installment_id : ''} onChange={(event) => setPaymentForm((current) => ({ ...current, installment_id: event.target.value }))} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2">
                   <option value="">Select installment</option>
-                  {selectedFee.installments.filter((item) => item.outstanding_amount > 0).map((item, index) => <option key={item.id} value={item.id}>Installment {index + 1} · balance {item.outstanding_amount.toFixed(2)}</option>)}
+                  {selectedFee.installments.filter((item) => item.outstanding_amount > 0).map((item, index) => <option key={item.id} value={item.id}>Installment {index + 1} · balance {money(item.outstanding_amount)}</option>)}
                 </select>
               </label>
             ) : null}
@@ -323,11 +416,16 @@ export function FeesPage() {
                 <tr key={payment.id}>
                   <td className="px-3 py-3">{payment.payment_date}<div className="text-slate-500">{payment.student_name}</div></td>
                   <td className="px-3 py-3">{payment.fee_title}</td>
-                  <td className="px-3 py-3">{payment.amount.toFixed(2)}{payment.record_type === 'reversal' ? ' (reversal)' : ''}</td>
+                  <td className="px-3 py-3">{money(payment.amount)}{payment.record_type === 'reversal' ? ' (reversal)' : ''}</td>
                   <td className="px-3 py-3">{payment.method}</td>
                   <td className="px-3 py-3"><div className="font-mono text-xs">{payment.receipt_number}</div><div className="capitalize text-slate-500">{payment.status}</div></td>
                   <td className="space-y-2 px-3 py-3">
-                    {payment.record_type === 'payment' ? <button type="button" onClick={() => saveReceipt(payment)} className="block text-xs font-semibold text-indigo-700 hover:underline">Download receipt</button> : null}
+                    {payment.record_type === 'payment' ? (
+                      <div className="flex flex-wrap gap-3">
+                        <button type="button" onClick={() => saveReceipt(payment)} className="text-xs font-semibold text-indigo-700 hover:underline">Download receipt</button>
+                        <button type="button" disabled={emailingId === payment.id} onClick={() => emailReceipt(payment)} className="text-xs font-semibold text-indigo-700 hover:underline disabled:opacity-50">{emailingId === payment.id ? 'Sending...' : 'Email receipt'}</button>
+                      </div>
+                    ) : null}
                     {payment.record_type === 'payment' && payment.status === 'confirmed' ? (
                       <div className="flex items-center gap-2">
                         <input aria-label={`Reversal reason for ${payment.receipt_number}`} value={reversalReasons[payment.id] || ''} onChange={(event) => setReversalReasons((current) => ({ ...current, [payment.id]: event.target.value }))} placeholder="Reason" className="w-28 rounded border border-slate-300 px-2 py-1 text-xs" />

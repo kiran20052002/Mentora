@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from typing import Literal
 
@@ -10,19 +10,66 @@ from app.schemas.lead import LeadSource, LeadStage
 
 
 class LeadSearchArgs(BaseModel):
+    search: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional student name, grade, subject, or parent name to match.",
+    )
     stage: LeadStage | None = None
     source: LeadSource | None = None
     limit: int = Field(default=10, ge=1, le=20)
 
 
 class StudentSearchArgs(BaseModel):
-    search: str = Field(..., min_length=2, max_length=100)
-    limit: int = Field(default=10, ge=1, le=20)
+    search: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional student name, grade, or subject. Omit to list students.",
+    )
+    lifecycle_status: str | None = Field(
+        default=None,
+        max_length=40,
+        description="Optional lifecycle filter such as Active.",
+    )
+    limit: int = Field(default=10, ge=1, le=50)
 
 
 class TrialSearchArgs(BaseModel):
     status: Literal["Scheduled", "Completed", "Cancelled", "No-show"] | None = None
+    search: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional student name, subject, batch, or tutor to match.",
+    )
+    from_date: date | None = Field(
+        default=None, description="Earliest scheduled date (YYYY-MM-DD), inclusive."
+    )
+    to_date: date | None = Field(
+        default=None, description="Latest scheduled date (YYYY-MM-DD), inclusive."
+    )
     limit: int = Field(default=10, ge=1, le=20)
+
+
+class BatchSearchArgs(BaseModel):
+    search: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional batch name, subject, grade, or tutor to match.",
+    )
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+class BatchIdArgs(BaseModel):
+    batch_id: str = Field(..., min_length=1, max_length=100)
+
+
+class DateRangeArgs(BaseModel):
+    from_date: date | None = Field(
+        default=None, description="Start of the reporting period (YYYY-MM-DD)."
+    )
+    to_date: date | None = Field(
+        default=None, description="End of the reporting period (YYYY-MM-DD)."
+    )
 
 
 class StudentIdArgs(BaseModel):
@@ -69,13 +116,15 @@ class CRMToolFactory:
 
         @tool("search_leads", args_schema=LeadSearchArgs)
         def search_leads(
+            search: str | None = None,
             stage: LeadStage | None = None,
             source: LeadSource | None = None,
             limit: int = 10,
         ) -> str:
-            """Find recent organization leads by admission stage or lead source."""
+            """Find recent organization leads by name, admission stage, or lead source."""
             items, total, _ = store.list_leads(
                 org_id=org_id,
+                search=search,
                 stage=stage,
                 source=source,
                 page=1,
@@ -89,25 +138,41 @@ class CRMToolFactory:
                     "subject": item.subject,
                     "stage": item.stage,
                     "source": item.source,
+                    "created_at": item.created_at.date().isoformat(),
+                    "updated_at": item.updated_at.date().isoformat(),
                 }
                 for item in items
             ]
             return _tool_result(
-                filters={"stage": stage, "source": source, "limit": limit},
+                filters={
+                    "search": search,
+                    "stage": stage,
+                    "source": source,
+                    "limit": limit,
+                },
                 records=records,
                 total=total,
             )
 
         @tool("search_students", args_schema=StudentSearchArgs)
-        def search_students(search: str, limit: int = 10) -> str:
-            """Find active or former students by student name, grade, or subject."""
-            records = store.list_students(
+        def search_students(
+            search: str | None = None,
+            lifecycle_status: str | None = None,
+            limit: int = 10,
+        ) -> str:
+            """Find or list students, optionally by name, grade, subject, or lifecycle status. Use this to resolve a student name to a student_id."""
+            all_records = store.list_students(
                 org_id=org_id,
                 search=search,
-                limit=limit,
+                lifecycle_status=lifecycle_status,
             )
+            records = all_records[:limit]
             return _tool_result(
-                filters={"search": search, "limit": limit},
+                filters={
+                    "search": search,
+                    "lifecycle_status": lifecycle_status,
+                    "limit": limit,
+                },
                 records=[
                     {
                         "id": item.id,
@@ -119,18 +184,35 @@ class CRMToolFactory:
                     }
                     for item in records
                 ],
-                total=len(records),
+                total=len(all_records),
             )
 
         @tool("search_trials", args_schema=TrialSearchArgs)
         def search_trials(
             status: Literal["Scheduled", "Completed", "Cancelled", "No-show"] | None = None,
+            search: str | None = None,
+            from_date: date | None = None,
+            to_date: date | None = None,
             limit: int = 10,
         ) -> str:
-            """List the most relevant trials in the authenticated organization."""
-            trials = store.list_trials(org_id=org_id, status_filter=status)[:limit]
+            """List trials by status, student/subject/tutor, and scheduled date range (e.g. this week)."""
+            all_trials = [
+                item
+                for item in store.list_trials(
+                    org_id=org_id, status_filter=status, search=search
+                )
+                if (from_date is None or item.scheduled_date >= from_date)
+                and (to_date is None or item.scheduled_date <= to_date)
+            ]
+            trials = all_trials[:limit]
             return _tool_result(
-                filters={"status": status, "limit": limit},
+                filters={
+                    "status": status,
+                    "search": search,
+                    "from_date": from_date.isoformat() if from_date else None,
+                    "to_date": to_date.isoformat() if to_date else None,
+                    "limit": limit,
+                },
                 records=[
                     {
                         "id": item.id,
@@ -143,7 +225,97 @@ class CRMToolFactory:
                     }
                     for item in trials
                 ],
-                total=len(trials),
+                total=len(all_trials),
+            )
+
+        @tool("search_batches", args_schema=BatchSearchArgs)
+        def search_batches(search: str | None = None, limit: int = 20) -> str:
+            """List batches with schedule, tutor, capacity, and enrolled student count."""
+            all_batches = store.list_batches(org_id=org_id, search=search)
+            batches = all_batches[:limit]
+            return _tool_result(
+                filters={"search": search, "limit": limit},
+                records=[
+                    {
+                        "batch_id": item.id,
+                        "name": item.name,
+                        "subject": item.subject,
+                        "grade": item.grade,
+                        "schedule": item.schedule,
+                        "assigned_tutor": item.assigned_tutor,
+                        "capacity": item.capacity,
+                        "enrolled_student_count": item.enrolled_student_count,
+                        "seats_available": max(
+                            0, item.capacity - item.enrolled_student_count
+                        ),
+                    }
+                    for item in batches
+                ],
+                total=len(all_batches),
+            )
+
+        @tool("get_batch_students", args_schema=BatchIdArgs)
+        def get_batch_students(batch_id: str) -> str:
+            """List the students assigned to one batch. Resolve batch_id with search_batches first."""
+            batch = store.get_batch_public_for_org(batch_id=batch_id, org_id=org_id)
+            students = store.list_batch_students(batch_id=batch.id, org_id=org_id)
+            return _tool_result(
+                filters={"batch_id": batch_id},
+                records=[
+                    {
+                        "id": item.id,
+                        "student_name": item.student_name,
+                        "grade": item.grade,
+                        "subject": item.subject,
+                        "lifecycle_status": item.lifecycle_status,
+                    }
+                    for item in students[:50]
+                ],
+                total=len(students),
+                batch_name=batch.name,
+                capacity=batch.capacity,
+            )
+
+        @tool
+        def get_lead_pipeline_counts() -> str:
+            """Count organization leads in each admission pipeline stage."""
+            counts = store.lead_stage_counts(org_id=org_id)
+            return _tool_result(
+                filters={},
+                records=[{"stage": stage, "count": count} for stage, count in counts.items()],
+                total=sum(counts.values()),
+            )
+
+        @tool("get_dashboard_metrics", args_schema=DateRangeArgs)
+        def get_dashboard_metrics(
+            from_date: date | None = None,
+            to_date: date | None = None,
+        ) -> str:
+            """Read institute KPIs: active students, new inquiries, admission conversion, upcoming trials, revenue, outstanding fees, and attendance for an optional date range."""
+            metrics = store.get_dashboard_analytics(
+                org_id=org_id, from_date=from_date, to_date=to_date
+            )
+            attendance = metrics.attendance
+            return _tool_result(
+                filters={
+                    "from_date": from_date.isoformat() if from_date else None,
+                    "to_date": to_date.isoformat() if to_date else None,
+                },
+                records=[
+                    {
+                        "active_students": metrics.active_students,
+                        "new_inquiries": metrics.new_inquiries,
+                        "enrolled_leads": metrics.enrolled_leads,
+                        "admission_conversion_rate": metrics.admission_conversion_rate,
+                        "upcoming_trial_count": metrics.upcoming_trial_count,
+                        "collected_revenue": metrics.collected_revenue,
+                        "outstanding_fees": metrics.outstanding_fees,
+                        "attendance_percentage": attendance.attendance_percentage,
+                        "attendance_sessions": attendance.sessions,
+                        "absent_count": attendance.absent_count,
+                    }
+                ],
+                total=1,
             )
 
         @tool("get_student_fees", args_schema=StudentIdArgs)
@@ -476,6 +648,10 @@ class CRMToolFactory:
             search_leads,
             search_students,
             search_trials,
+            search_batches,
+            get_batch_students,
+            get_lead_pipeline_counts,
+            get_dashboard_metrics,
             get_student_fees,
             get_student_attendance,
             search_students_by_attendance,

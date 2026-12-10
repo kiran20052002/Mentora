@@ -9,7 +9,7 @@ router = APIRouter(prefix="/notifications", tags=["notifications"])
 
 
 @router.get("", response_model=list[NotificationPublic])
-async def list_notifications(
+def list_notifications(
     unread_only: bool = False,
     current_user: UserRecord = Depends(get_current_user),
 ) -> list[NotificationPublic]:
@@ -21,7 +21,7 @@ async def list_notifications(
 
 
 @router.get("/unread-count")
-async def unread_notification_count(
+def unread_notification_count(
     current_user: UserRecord = Depends(get_current_user),
 ) -> dict[str, int]:
     return {
@@ -33,7 +33,7 @@ async def unread_notification_count(
 
 
 @router.patch("/{notification_id}/read", response_model=NotificationPublic)
-async def mark_notification_read(
+def mark_notification_read(
     notification_id: str,
     current_user: UserRecord = Depends(get_current_user),
 ) -> NotificationPublic:
@@ -42,3 +42,16 @@ async def mark_notification_read(
         org_id=current_user.organization_id,
         user_id=current_user.id,
     )
+
+
+@router.post("/read-all")
+def mark_all_notifications_read(
+    current_user: UserRecord = Depends(get_current_user),
+) -> dict[str, int]:
+    """Mark all of the current user's unread notifications as read in one call."""
+    return {
+        "updated": store.mark_all_notifications_read(
+            org_id=current_user.organization_id,
+            user_id=current_user.id,
+        )
+    }

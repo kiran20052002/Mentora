@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { apiRequest } from '../lib/api'
 
 export function AcademicsPage() {
   const { token } = useAuth()
+  const [searchParams] = useSearchParams()
   const [batches, setBatches] = useState([])
   const [students, setStudents] = useState([])
   const [tests, setTests] = useState([])
   const [selectedTestId, setSelectedTestId] = useState('')
-  const [selectedStudentId, setSelectedStudentId] = useState('')
+  const [selectedStudentId, setSelectedStudentId] = useState(
+    () => searchParams.get('student_id') || ''
+  )
   const [roster, setRoster] = useState([])
   const [results, setResults] = useState([])
   const [performance, setPerformance] = useState(null)
@@ -82,7 +86,7 @@ export function AcademicsPage() {
         body: { ...form, max_marks: Number(form.max_marks) },
       })
       setTests((current) => [...current, created].sort((a, b) => b.test_date.localeCompare(a.test_date)))
-      setSelectedTestId(created.id)
+      selectTest(created.id)
       setForm((current) => ({ ...current, title: '', test_date: '', max_marks: '', description: '' }))
     } catch (err) {
       setError(err.message || 'Failed to create test.')
@@ -91,9 +95,53 @@ export function AcademicsPage() {
     }
   }
 
-  const saveScore = async (studentId) => {
+  const selectTest = (testId) => {
+    // Unsaved marks belong to the previous test's roster; never carry them over.
+    setScores({})
+    setSelectedTestId(testId)
+  }
+
+  const deleteTest = async () => {
+    const test = tests.find((item) => item.id === selectedTestId)
+    if (!test) return
+    const warning = test.result_count
+      ? ` Its ${test.result_count} recorded result(s) will also be deleted.`
+      : ''
+    if (!window.confirm(`Delete the test "${test.title}"?${warning} This cannot be undone.`)) {
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      await apiRequest(`/tests/${test.id}`, { method: 'DELETE', token })
+      const remaining = tests.filter((item) => item.id !== test.id)
+      setTests(remaining)
+      selectTest(remaining[0]?.id || '')
+      await loadPerformance()
+    } catch (err) {
+      setError(err.message || 'Failed to delete test.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const pendingScoreIds = Object.keys(scores).filter(
+    (studentId) => scores[studentId] !== '' && scores[studentId] !== undefined
+  )
+
+  const saveAllScores = async () => {
+    setBusy(true)
+    for (const studentId of pendingScoreIds) {
+      const saved = await saveScore(studentId, { refreshPerformance: false })
+      if (!saved) break
+    }
+    await loadPerformance()
+    setBusy(false)
+  }
+
+  const saveScore = async (studentId, { refreshPerformance = true } = {}) => {
     const value = scores[studentId]
-    if (value === undefined || value === '') return
+    if (value === undefined || value === '') return false
     const existing = results.find((result) => result.student_id === studentId)
     setError('')
     try {
@@ -108,10 +156,23 @@ export function AcademicsPage() {
         }
       )
       setResults((current) => [...current.filter((result) => result.student_id !== studentId), saved])
-      setScores((current) => ({ ...current, [studentId]: '' }))
-      await loadPerformance()
+      setScores((current) => {
+        const next = { ...current }
+        delete next[studentId]
+        return next
+      })
+      setTests((current) =>
+        current.map((test) =>
+          test.id === selectedTestId && !existing
+            ? { ...test, result_count: (test.result_count || 0) + 1 }
+            : test
+        )
+      )
+      if (refreshPerformance) await loadPerformance()
+      return true
     } catch (err) {
       setError(err.message || 'Failed to save marks.')
+      return false
     }
   }
 
@@ -150,11 +211,37 @@ export function AcademicsPage() {
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
         <h2 className="text-lg font-semibold text-slate-900">Record student marks</h2>
         <label className="block text-sm font-medium text-slate-700">Test
-          <select value={selectedTestId} onChange={(event) => setSelectedTestId(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2">
+          <select value={selectedTestId} onChange={(event) => selectTest(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2">
             <option value="">Select a test</option>
             {tests.map((test) => <option key={test.id} value={test.id}>{test.title} · {test.batch_name} · max {test.max_marks}</option>)}
           </select>
         </label>
+        {selectedTest ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600">
+            <span>
+              {selectedTest.test_date} · {selectedTest.batch_name}
+              {selectedTest.description ? ` · ${selectedTest.description}` : ''}
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={saveAllScores}
+                disabled={busy || pendingScoreIds.length === 0}
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+              >
+                Save all marks{pendingScoreIds.length ? ` (${pendingScoreIds.length})` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={deleteTest}
+                disabled={busy}
+                className="rounded-lg border border-red-200 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-40"
+              >
+                Delete test
+              </button>
+            </div>
+          </div>
+        ) : null}
         {selectedTest ? (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
@@ -191,7 +278,7 @@ export function AcademicsPage() {
         </label>
         {performance ? (
           <>
-            <div className="rounded-xl bg-indigo-50 p-4"><p className="text-sm text-indigo-800">{performance.student_name} · Average</p><p className="text-2xl font-bold text-indigo-900">{performance.average_percentage}%</p></div>
+            <div className="rounded-xl bg-indigo-50 p-4"><p className="text-sm text-indigo-800">{performance.student_name} · Average</p><p className="text-2xl font-bold text-indigo-900">{performance.trend.length ? `${performance.average_percentage}%` : '—'}</p></div>
             <div className="overflow-x-auto rounded-xl border border-slate-200">
               <table className="w-full text-left text-sm">
                 <thead className="bg-slate-50 text-xs uppercase text-slate-500"><tr><th className="px-3 py-3">Date</th><th className="px-3 py-3">Test</th><th className="px-3 py-3">Score</th><th className="px-3 py-3">Percentage</th></tr></thead>

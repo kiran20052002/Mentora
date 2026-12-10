@@ -26,7 +26,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
     response_model=AuthResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def register(payload: RegisterRequest) -> AuthResponse:
+def register(payload: RegisterRequest) -> AuthResponse:
     """Register a new user, onboard their organization as owner, and issue a JWT."""
     hashed = hash_password(payload.password)
     user, org = store.create_user_with_organization(
@@ -51,7 +51,7 @@ async def register(payload: RegisterRequest) -> AuthResponse:
     "/login",
     response_model=AuthResponse,
 )
-async def login(payload: LoginRequest) -> AuthResponse:
+def login(payload: LoginRequest) -> AuthResponse:
     """Authenticate an existing user and issue a JWT."""
     user = store.get_user_by_email(payload.email)
     if user is None or not verify_password(payload.password, user.hashed_password):
@@ -76,14 +76,14 @@ async def login(payload: LoginRequest) -> AuthResponse:
 
 
 @router.post("/logout")
-async def logout(payload: dict = Depends(get_current_token_payload)) -> dict[str, str]:
+def logout(payload: dict = Depends(get_current_token_payload)) -> dict[str, str]:
     """Revoke the current JWT access token."""
     store.revoke_token_jti(payload["jti"])
     return {"message": "Logged out successfully."}
 
 
 @router.get("/me", response_model=MeResponse)
-async def me(
+def me(
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> MeResponse:

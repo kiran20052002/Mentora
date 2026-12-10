@@ -84,10 +84,16 @@ from app.schemas.lead import (
     LeadRecord,
     LeadStageTransitionRequest,
     LeadUpdateRequest,
+    VALID_LEAD_STAGES,
 )
 from app.schemas.organization import OrganizationRecord, OrganizationSettings
 from app.schemas.notifications import EmailDeliveryRecord, NotificationRecord, ReminderRecord
-from app.schemas.student import ConvertLeadRequest, StudentPublic, StudentRecord
+from app.schemas.student import (
+    ConvertLeadRequest,
+    StudentPublic,
+    StudentRecord,
+    StudentUpdateRequest,
+)
 from app.schemas.trial import (
     TrialCreateRequest,
     TrialOutcomeRequest,
@@ -146,6 +152,22 @@ class InMemoryStore:
         self._ai_lock = threading.RLock()
         self._agent_sessions_by_id: dict[str, AgentSessionRecord] = {}
         self._agent_messages_by_id: dict[str, AgentMessageRecord] = {}
+
+    @staticmethod
+    def _where(records: Any, **filters: Any) -> list[Any]:
+        """Return records whose fields equal every given filter value.
+
+        Mongo-backed maps answer this with an indexed query instead of
+        loading every organization's documents into memory.
+        """
+        find_where = getattr(records, "find_where", None)
+        if find_where is not None:
+            return find_where(filters)
+        return [
+            record
+            for record in records.values()
+            if all(getattr(record, field) == value for field, value in filters.items())
+        ]
 
     def reset(self) -> None:
         """Clear all stored records (used for test isolation)."""
@@ -230,6 +252,20 @@ class InMemoryStore:
                 )
                 self._notifications_by_id[notification_id] = record
             return record
+
+    def mark_all_notifications_read(self, *, org_id: str, user_id: str) -> int:
+        """Mark every unread notification of a user as read; return how many changed."""
+        with self._notification_lock:
+            now = datetime.now(timezone.utc)
+            changed = 0
+            for record in self.list_notifications(
+                org_id=org_id, user_id=user_id, unread_only=True
+            ):
+                self._notifications_by_id[record.id] = record.model_copy(
+                    update={"is_read": True, "read_at": now}
+                )
+                changed += 1
+            return changed
 
     def save_reminder(self, record: ReminderRecord) -> ReminderRecord:
         with self._notification_lock:
@@ -450,7 +486,11 @@ class InMemoryStore:
     def _to_contact_public(self, contact: ContactRecord) -> ContactPublic:
         lead_count = sum(
             1
-            for lead in self._leads_by_id.values()
+            for lead in self._where(
+                self._leads_by_id,
+                organization_id=contact.organization_id,
+                contact_id=contact.id,
+            )
             if lead.organization_id == contact.organization_id
             and lead.contact_id == contact.id
         )
@@ -503,7 +543,7 @@ class InMemoryStore:
     ) -> tuple[list[ContactPublic], int, int]:
         records = [
             c
-            for c in self._contacts_by_id.values()
+            for c in self._where(self._contacts_by_id, organization_id=org_id)
             if c.organization_id == org_id
         ]
         if archived is not None:
@@ -529,8 +569,21 @@ class InMemoryStore:
     ) -> ContactPublic:
         contact = self.get_contact_for_org(contact_id=contact_id, org_id=org_id)
         updates = payload.model_dump(exclude_unset=True)
-        if "student_names" in updates and updates["student_names"] is not None:
-            updates["student_names"] = list(dict.fromkeys(updates["student_names"]))
+        # Required fields cannot be cleared; an explicit null means "no change".
+        for field in ("parent_name", "phone", "student_names", "is_archived"):
+            if field in updates and updates[field] is None:
+                updates.pop(field)
+        for field in ("parent_name", "phone"):
+            if field in updates:
+                updates[field] = updates[field].strip()
+                if len(updates[field]) < 2:
+                    raise BadRequestError(f"{field.replace('_', ' ').capitalize()} is too short.")
+        if "notes" in updates and isinstance(updates["notes"], str):
+            updates["notes"] = updates["notes"].strip() or None
+        if "student_names" in updates:
+            updates["student_names"] = list(
+                dict.fromkeys(name.strip() for name in updates["student_names"] if name.strip())
+            )
         updated = contact.model_copy(
             update={**updates, "updated_at": datetime.now(timezone.utc)}
         )
@@ -545,12 +598,34 @@ class InMemoryStore:
             **lead.model_dump(),
             contact_name=contact.parent_name if contact else None,
             contact_phone=contact.phone if contact else None,
+            student_id=self._student_ids_by_lead_id.get(lead.id),
         )
 
     def create_lead(
         self, *, org_id: str, user: UserRecord, payload: LeadCreateRequest
     ) -> LeadPublic:
         contact = self.get_contact_for_org(contact_id=payload.contact_id, org_id=org_id)
+        if contact.is_archived:
+            raise BadRequestError("Restore this archived contact before adding an inquiry.")
+        student_key = payload.student_name.strip().lower()
+        subject_key = payload.subject.strip().lower()
+        duplicate = next(
+            (
+                lead
+                for lead in self._where(
+                    self._leads_by_id, organization_id=org_id, contact_id=contact.id
+                )
+                if lead.stage != "Lost"
+                and lead.student_name.strip().lower() == student_key
+                and lead.subject.strip().lower() == subject_key
+            ),
+            None,
+        )
+        if duplicate is not None:
+            raise ConflictError(
+                f"{duplicate.student_name} already has an open {duplicate.subject} "
+                f"inquiry for this parent (stage: {duplicate.stage})."
+            )
         now = datetime.now(timezone.utc)
         lead = LeadRecord(
             id=str(uuid.uuid4()),
@@ -605,6 +680,45 @@ class InMemoryStore:
         lead = self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
         return self._to_lead_public(lead)
 
+    def _filter_leads(
+        self,
+        *,
+        org_id: str,
+        search: str | None = None,
+        source: str | None = None,
+        contact_id: str | None = None,
+    ) -> list[LeadRecord]:
+        """Leads matching every filter except stage (shared by list and counts)."""
+        records = [
+            lead
+            for lead in self._where(self._leads_by_id, organization_id=org_id)
+            if lead.organization_id == org_id
+        ]
+        if source:
+            records = [lead for lead in records if lead.source == source]
+        if contact_id:
+            records = [lead for lead in records if lead.contact_id == contact_id]
+
+        if search and search.strip():
+            q = search.strip().lower()
+            # Load the organization's contacts once instead of once per lead.
+            matching_contact_ids = {
+                contact.id
+                for contact in self._where(self._contacts_by_id, organization_id=org_id)
+                if q in contact.parent_name.lower()
+                or q in contact.phone.lower()
+                or (contact.email is not None and q in contact.email.lower())
+            }
+            records = [
+                lead
+                for lead in records
+                if q in lead.student_name.lower()
+                or q in lead.grade.lower()
+                or q in lead.subject.lower()
+                or lead.contact_id in matching_contact_ids
+            ]
+        return records
+
     def list_leads(
         self,
         *,
@@ -613,46 +727,60 @@ class InMemoryStore:
         stage: str | None = None,
         source: str | None = None,
         contact_id: str | None = None,
+        sort: str = "newest",
         page: int = 1,
         limit: int = 20,
     ) -> tuple[list[LeadPublic], int, int]:
-        records = [
-            lead for lead in self._leads_by_id.values() if lead.organization_id == org_id
-        ]
+        records = self._filter_leads(
+            org_id=org_id, search=search, source=source, contact_id=contact_id
+        )
         if stage:
             records = [lead for lead in records if lead.stage == stage]
-        if source:
-            records = [lead for lead in records if lead.source == source]
-        if contact_id:
-            records = [lead for lead in records if lead.contact_id == contact_id]
 
-        if search and search.strip():
-            q = search.strip().lower()
-            filtered = []
-            for lead in records:
-                contact = self._contacts_by_id.get(lead.contact_id)
-                parent_match = contact is not None and (
-                    q in contact.parent_name.lower() or q in contact.phone.lower()
-                )
-                if (
-                    q in lead.student_name.lower()
-                    or q in lead.grade.lower()
-                    or q in lead.subject.lower()
-                    or parent_match
-                ):
-                    filtered.append(lead)
-            records = filtered
-
-        records.sort(key=lambda lead: lead.created_at, reverse=True)
+        if sort == "oldest":
+            records.sort(key=lambda lead: lead.created_at)
+        elif sort == "updated":
+            records.sort(key=lambda lead: lead.updated_at, reverse=True)
+        elif sort == "name":
+            records.sort(key=lambda lead: lead.student_name.lower())
+        else:
+            records.sort(key=lambda lead: lead.created_at, reverse=True)
         paged, total, total_pages = _paginate(records, page, limit)
         return [self._to_lead_public(lead) for lead in paged], total, total_pages
+
+    def lead_stage_counts(
+        self,
+        *,
+        org_id: str,
+        search: str | None = None,
+        source: str | None = None,
+        contact_id: str | None = None,
+    ) -> dict[str, int]:
+        counts = {stage: 0 for stage in VALID_LEAD_STAGES}
+        for lead in self._filter_leads(
+            org_id=org_id, search=search, source=source, contact_id=contact_id
+        ):
+            counts[lead.stage] = counts.get(lead.stage, 0) + 1
+        return counts
 
     def update_lead(
         self, *, lead_id: str, org_id: str, payload: LeadUpdateRequest
     ) -> LeadPublic:
         lead = self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
         updates = payload.model_dump(exclude_unset=True)
-        if "contact_id" in updates and updates["contact_id"] is not None:
+        # Required fields cannot be cleared; an explicit null means "no change".
+        for field in ("contact_id", "student_name", "grade", "subject", "source"):
+            if field in updates and updates[field] is None:
+                updates.pop(field)
+        for field in ("student_name", "grade", "subject"):
+            if field in updates:
+                updates[field] = updates[field].strip()
+                if not updates[field]:
+                    raise BadRequestError(f"{field.replace('_', ' ').capitalize()} cannot be empty.")
+        for field in ("preferred_batch", "notes"):
+            if isinstance(updates.get(field), str):
+                updates[field] = updates[field].strip() or None
+        if "contact_id" in updates:
             self.get_contact_for_org(contact_id=updates["contact_id"], org_id=org_id)
 
         updated = lead.model_copy(
@@ -663,6 +791,19 @@ class InMemoryStore:
 
     def delete_lead(self, *, lead_id: str, org_id: str) -> None:
         self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
+        if lead_id in self._student_ids_by_lead_id:
+            raise ConflictError(
+                "This lead has been converted to a student and cannot be deleted."
+            )
+        if self._where(self._trials_by_id, organization_id=org_id, lead_id=lead_id):
+            raise ConflictError(
+                "This lead has trial classes on record and cannot be deleted. "
+                "Mark it as Lost instead."
+            )
+        for activity in self._where(
+            self._activities_by_id, organization_id=org_id, lead_id=lead_id
+        ):
+            del self._activities_by_id[activity.id]
         del self._leads_by_id[lead_id]
 
     def transition_lead_stage(
@@ -805,7 +946,9 @@ class InMemoryStore:
         self.get_contact_for_org(contact_id=contact_id, org_id=org_id)
         items = [
             a
-            for a in self._activities_by_id.values()
+            for a in self._where(
+                self._activities_by_id, organization_id=org_id, contact_id=contact_id
+            )
             if a.organization_id == org_id and a.contact_id == contact_id
         ]
         items.sort(key=lambda a: a.created_at, reverse=True)
@@ -817,7 +960,9 @@ class InMemoryStore:
         self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
         items = [
             a
-            for a in self._activities_by_id.values()
+            for a in self._where(
+                self._activities_by_id, organization_id=org_id, lead_id=lead_id
+            )
             if a.organization_id == org_id and a.lead_id == lead_id
         ]
         items.sort(key=lambda a: a.created_at, reverse=True)
@@ -848,7 +993,7 @@ class InMemoryStore:
         exclude_trial_id: str | None = None,
     ) -> None:
         normalized_tutor = assigned_tutor.strip().lower()
-        for existing in self._trials_by_id.values():
+        for existing in self._where(self._trials_by_id, organization_id=org_id):
             if existing.organization_id != org_id:
                 continue
             if exclude_trial_id and existing.id == exclude_trial_id:
@@ -872,6 +1017,13 @@ class InMemoryStore:
         self, *, org_id: str, user: UserRecord, payload: TrialCreateRequest
     ) -> TrialPublic:
         lead = self.get_lead_for_org(lead_id=payload.lead_id, org_id=org_id)
+        if lead.stage == "Enrolled":
+            raise BadRequestError("This student is already enrolled; no trial is needed.")
+        if lead.stage == "Lost":
+            raise BadRequestError(
+                "This lead is marked as Lost. Move it back to Inquiry or Qualified "
+                "before scheduling a trial."
+            )
         self._ensure_no_trial_conflict(
             org_id=org_id,
             scheduled_date=payload.scheduled_date,
@@ -934,7 +1086,9 @@ class InMemoryStore:
         search: str | None = None,
     ) -> list[TrialPublic]:
         records = [
-            t for t in self._trials_by_id.values() if t.organization_id == org_id
+            t
+            for t in self._where(self._trials_by_id, organization_id=org_id)
+            if t.organization_id == org_id
         ]
         if status_filter:
             records = [t for t in records if t.status == status_filter]
@@ -1013,10 +1167,13 @@ class InMemoryStore:
         payload: TrialOutcomeRequest,
     ) -> TrialPublic:
         trial = self.get_trial_for_org(trial_id=trial_id, org_id=org_id)
+        if trial.status == "Cancelled":
+            raise BadRequestError("An outcome cannot be recorded for a cancelled trial.")
         updated = trial.model_copy(
             update={
                 "status": payload.status,
-                "attendance": payload.attendance,
+                # A no-show means the student did not attend, whatever was ticked.
+                "attendance": payload.attendance and payload.status != "No-show",
                 "tutor_feedback": payload.tutor_feedback,
                 "parent_feedback": payload.parent_feedback,
                 "outcome": payload.outcome,
@@ -1039,14 +1196,14 @@ class InMemoryStore:
             activity_type="trial_event",
             title=f"Trial outcome recorded: {payload.outcome}",
             description=(
-                f"Status: {payload.status}, Attended: {'Yes' if payload.attendance else 'No'}."
+                f"Status: {payload.status}, Attended: {'Yes' if updated.attendance else 'No'}."
                 f"{follow_up_note}"
             ),
             metadata={
                 "trial_id": trial.id,
                 "status": payload.status,
                 "outcome": payload.outcome,
-                "attendance": payload.attendance,
+                "attendance": updated.attendance,
                 "follow_up_date": (
                     payload.follow_up_date.isoformat()
                     if payload.follow_up_date
@@ -1167,7 +1324,9 @@ class InMemoryStore:
         limit: int | None = None,
     ) -> list[StudentPublic]:
         records = [
-            s for s in self._students_by_id.values() if s.organization_id == org_id
+            s
+            for s in self._where(self._students_by_id, organization_id=org_id)
+            if s.organization_id == org_id
         ]
         if lifecycle_status:
             records = [s for s in records if s.lifecycle_status == lifecycle_status]
@@ -1194,6 +1353,43 @@ class InMemoryStore:
         if student.organization_id != org_id:
             raise AuthorizationError("You do not have access to this student.")
         return self._to_student_public(student)
+
+    def update_student(
+        self, *, student_id: str, org_id: str, user: UserRecord, payload: StudentUpdateRequest
+    ) -> StudentPublic:
+        self.get_student_public_for_org(student_id=student_id, org_id=org_id)
+        student = self._students_by_id[student_id]
+        updates = payload.model_dump(exclude_unset=True)
+        if updates.get("lifecycle_status") is None:
+            updates.pop("lifecycle_status", None)
+        if "notes" in updates and isinstance(updates["notes"], str):
+            updates["notes"] = updates["notes"].strip() or None
+        if not updates:
+            return self._to_student_public(student)
+        updated = student.model_copy(
+            update={**updates, "updated_at": datetime.now(timezone.utc)}
+        )
+        self._students_by_id[student_id] = updated
+        if updated.lifecycle_status != student.lifecycle_status:
+            self._record_activity(
+                org_id=org_id,
+                entity_type="lead",
+                entity_id=student.lead_id,
+                contact_id=student.contact_id,
+                lead_id=student.lead_id,
+                activity_type="note",
+                title=f"Student status changed to {updated.lifecycle_status}",
+                description=(
+                    f"{student.student_name} moved from {student.lifecycle_status} "
+                    f"to {updated.lifecycle_status}."
+                ),
+                metadata={
+                    "student_id": student.id,
+                    "status": updated.lifecycle_status,
+                },
+                user=user,
+            )
+        return self._to_student_public(updated)
 
     # --- Batches ---
 
@@ -1225,7 +1421,11 @@ class InMemoryStore:
         return self._to_batch_public(self.get_batch_for_org(batch_id=batch_id, org_id=org_id))
 
     def list_batches(self, *, org_id: str, search: str | None = None) -> list[BatchPublic]:
-        records = [b for b in self._batches_by_id.values() if b.organization_id == org_id]
+        records = [
+            b
+            for b in self._where(self._batches_by_id, organization_id=org_id)
+            if b.organization_id == org_id
+        ]
         if search and search.strip():
             query = search.strip().lower()
             records = [
@@ -1264,9 +1464,11 @@ class InMemoryStore:
 
     def delete_batch(self, *, batch_id: str, org_id: str) -> None:
         self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
-        if any(s.batch_id == batch_id for s in self._attendance_sessions_by_id.values()):
+        if self._where(
+            self._attendance_sessions_by_id, organization_id=org_id, batch_id=batch_id
+        ):
             raise ConflictError("Batch has attendance history and cannot be deleted.")
-        if any(t.batch_id == batch_id for t in self._tests_by_id.values()):
+        if self._where(self._tests_by_id, organization_id=org_id, batch_id=batch_id):
             raise ConflictError("Batch has assigned tests and cannot be deleted.")
         student_ids = self._batch_student_ids.pop(batch_id, set())
         del self._batches_by_id[batch_id]
@@ -1354,7 +1556,12 @@ class InMemoryStore:
 
     def _to_attendance_session_public(self, session: AttendanceSessionRecord) -> AttendanceSessionPublic:
         entries = [
-            entry for entry in self._attendance_entries_by_id.values()
+            entry
+            for entry in self._where(
+                self._attendance_entries_by_id,
+                organization_id=session.organization_id,
+                session_id=session.id,
+            )
             if entry.session_id == session.id
         ]
         attended = sum(entry.status in {"Present", "Late"} for entry in entries)
@@ -1393,7 +1600,11 @@ class InMemoryStore:
         self, *, org_id: str, batch_id: str | None = None,
         from_date: date | None = None, to_date: date | None = None,
     ) -> list[AttendanceSessionPublic]:
-        records = [s for s in self._attendance_sessions_by_id.values() if s.organization_id == org_id]
+        records = [
+            s
+            for s in self._where(self._attendance_sessions_by_id, organization_id=org_id)
+            if s.organization_id == org_id
+        ]
         if batch_id:
             self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
             records = [s for s in records if s.batch_id == batch_id]
@@ -1447,7 +1658,11 @@ class InMemoryStore:
         self, *, org_id: str, batch_id: str | None = None, student_id: str | None = None,
         from_date: date | None = None, to_date: date | None = None, status_filter: str | None = None,
     ) -> list[AttendanceEntryPublic]:
-        records = [e for e in self._attendance_entries_by_id.values() if e.organization_id == org_id]
+        records = [
+            e
+            for e in self._where(self._attendance_entries_by_id, organization_id=org_id)
+            if e.organization_id == org_id
+        ]
         if batch_id:
             self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
             records = [e for e in records if e.batch_id == batch_id]
@@ -1468,7 +1683,10 @@ class InMemoryStore:
     ) -> list[AttendanceEntryPublic]:
         self._get_attendance_session(session_id=session_id, org_id=org_id)
         records = [
-            entry for entry in self._attendance_entries_by_id.values()
+            entry
+            for entry in self._where(
+                self._attendance_entries_by_id, organization_id=org_id, session_id=session_id
+            )
             if entry.organization_id == org_id and entry.session_id == session_id
         ]
         records.sort(key=lambda entry: self._students_by_id[entry.student_id].student_name.lower())
@@ -1483,7 +1701,8 @@ class InMemoryStore:
             from_date=from_date, to_date=to_date,
         )
         sessions = [
-            session for session in self._attendance_sessions_by_id.values()
+            session
+            for session in self._where(self._attendance_sessions_by_id, organization_id=org_id)
             if session.organization_id == org_id
             and (batch_id is None or session.batch_id == batch_id)
             and (from_date is None or session.session_date >= from_date)
@@ -1517,7 +1736,13 @@ class InMemoryStore:
         return TestPublic(
             **test.model_dump(),
             batch_name=self._batches_by_id[test.batch_id].name,
-            result_count=sum(result.test_id == test.id for result in self._test_results_by_id.values()),
+            result_count=len(
+                self._where(
+                    self._test_results_by_id,
+                    organization_id=test.organization_id,
+                    test_id=test.id,
+                )
+            ),
         )
 
     def create_test(self, *, org_id: str, user: UserRecord, payload: TestCreateRequest) -> TestPublic:
@@ -1533,7 +1758,11 @@ class InMemoryStore:
     def list_tests(
         self, *, org_id: str, batch_id: str | None = None, student_id: str | None = None
     ) -> list[TestPublic]:
-        tests = [t for t in self._tests_by_id.values() if t.organization_id == org_id]
+        tests = [
+            t
+            for t in self._where(self._tests_by_id, organization_id=org_id)
+            if t.organization_id == org_id
+        ]
         if batch_id:
             self.get_batch_for_org(batch_id=batch_id, org_id=org_id)
             tests = [t for t in tests if t.batch_id == batch_id]
@@ -1557,16 +1786,24 @@ class InMemoryStore:
         updates = payload.model_dump(exclude_unset=True)
         if "batch_id" in updates:
             self.get_batch_for_org(batch_id=updates["batch_id"], org_id=org_id)
-            if any(result.test_id == test_id for result in self._test_results_by_id.values()):
+            if self._where(self._test_results_by_id, organization_id=org_id, test_id=test_id):
                 raise ConflictError("A test with recorded results cannot be reassigned to another batch.")
         max_marks = updates.get("max_marks", test.max_marks)
-        if any(result.test_id == test_id and result.marks > max_marks for result in self._test_results_by_id.values()):
+        if any(
+            result.marks > max_marks
+            for result in self._where(
+                self._test_results_by_id, organization_id=org_id, test_id=test_id
+            )
+        ):
             raise BadRequestError("Maximum marks cannot be lower than an already recorded score.")
         updated = test.model_copy(update={**updates, "updated_at": datetime.now(timezone.utc)})
         self._tests_by_id[test_id] = updated
         if max_marks != test.max_marks:
             now = datetime.now(timezone.utc)
-            for result_id, result in list(self._test_results_by_id.items()):
+            for result in self._where(
+                self._test_results_by_id, organization_id=org_id, test_id=test_id
+            ):
+                result_id = result.id
                 if result.test_id == test_id:
                     self._test_results_by_id[result_id] = result.model_copy(
                         update={
@@ -1578,7 +1815,10 @@ class InMemoryStore:
 
     def delete_test(self, *, test_id: str, org_id: str) -> None:
         self._get_test_for_org(test_id=test_id, org_id=org_id)
-        for result_id, result in list(self._test_results_by_id.items()):
+        for result in self._where(
+            self._test_results_by_id, organization_id=org_id, test_id=test_id
+        ):
+            result_id = result.id
             if result.test_id == test_id:
                 del self._test_results_by_id[result_id]
                 self._test_result_ids_by_test_student.pop((test_id, result.student_id), None)
@@ -1643,7 +1883,13 @@ class InMemoryStore:
         self, *, test_id: str, org_id: str
     ) -> list[TestResultPublic]:
         self._get_test_for_org(test_id=test_id, org_id=org_id)
-        results = [r for r in self._test_results_by_id.values() if r.test_id == test_id]
+        results = [
+            r
+            for r in self._where(
+                self._test_results_by_id, organization_id=org_id, test_id=test_id
+            )
+            if r.test_id == test_id
+        ]
         results.sort(key=lambda r: self._students_by_id[r.student_id].student_name.lower())
         return [self._to_test_result_public(result) for result in results]
 
@@ -1653,7 +1899,13 @@ class InMemoryStore:
             raise NotFoundError("Student not found.")
         if student.organization_id != org_id:
             raise AuthorizationError("You do not have access to this student.")
-        results = [r for r in self._test_results_by_id.values() if r.student_id == student_id]
+        results = [
+            r
+            for r in self._where(
+                self._test_results_by_id, organization_id=org_id, student_id=student_id
+            )
+            if r.student_id == student_id
+        ]
         results.sort(key=lambda r: (self._tests_by_id[r.test_id].test_date, r.recorded_at))
         points = [
             PerformancePoint(
@@ -1703,13 +1955,19 @@ class InMemoryStore:
             payment.amount
             if payment.record_type == "payment"
             else -payment.amount
-            for payment in self._payments_by_id.values()
+            for payment in self._where(self._payments_by_id, fee_id=fee_id)
             if payment.fee_id == fee_id
         )
         return round(paid, 2)
 
     def _to_fee_public(self, fee: FeeRecord) -> FeePublic:
-        payments = [payment for payment in self._payments_by_id.values() if payment.fee_id == fee.id]
+        payments = [
+            payment
+            for payment in self._where(
+                self._payments_by_id, organization_id=fee.organization_id, fee_id=fee.id
+            )
+            if payment.fee_id == fee.id
+        ]
         paid_total = round(
             sum(payment.amount if payment.record_type == "payment" else -payment.amount for payment in payments),
             2,
@@ -1794,7 +2052,8 @@ class InMemoryStore:
         if student_id:
             self.get_student_public_for_org(student_id=student_id, org_id=org_id)
         fees = [
-            fee for fee in self._fees_by_id.values()
+            fee
+            for fee in self._where(self._fees_by_id, organization_id=org_id)
             if fee.organization_id == org_id and (student_id is None or fee.student_id == student_id)
         ]
         records = [self._to_fee_public(fee) for fee in fees]
@@ -1811,7 +2070,12 @@ class InMemoryStore:
         student = self._students_by_id[payment.student_id]
         reversed_by = next(
             (
-                record.id for record in self._payments_by_id.values()
+                record.id
+                for record in self._where(
+                    self._payments_by_id,
+                    organization_id=payment.organization_id,
+                    reverses_payment_id=payment.id,
+                )
                 if record.reverses_payment_id == payment.id
             ),
             None,
@@ -1841,7 +2105,12 @@ class InMemoryStore:
                 raise BadRequestError("Select an installment for this payment.")
             existing = next(
                 (
-                    payment for payment in self._payments_by_id.values()
+                    payment
+                    for payment in self._where(
+                        self._payments_by_id,
+                        organization_id=org_id,
+                        idempotency_key=payload.idempotency_key,
+                    )
                     if payment.organization_id == org_id
                     and payment.idempotency_key == payload.idempotency_key
                 ),
@@ -1872,7 +2141,11 @@ class InMemoryStore:
                 installment_paid = round(
                     sum(
                         record.amount if record.record_type == "payment" else -record.amount
-                        for record in self._payments_by_id.values()
+                        for record in self._where(
+                            self._payments_by_id,
+                            organization_id=fee.organization_id,
+                            fee_id=fee.id,
+                        )
                         if record.fee_id == fee.id
                         and record.installment_id == installment.id
                     ),
@@ -1917,7 +2190,14 @@ class InMemoryStore:
             original = self._get_payment_for_org(payment_id=payment_id, org_id=org_id)
             if original.record_type != "payment":
                 raise ConflictError("Only confirmed payments can be reversed.")
-            if any(record.reverses_payment_id == original.id for record in self._payments_by_id.values()):
+            if any(
+                record.reverses_payment_id == original.id
+                for record in self._where(
+                    self._payments_by_id,
+                    organization_id=org_id,
+                    reverses_payment_id=original.id,
+                )
+            ):
                 raise ConflictError("This payment has already been reversed.")
             fee = self._get_fee_for_org(fee_id=original.fee_id, org_id=org_id)
             now = datetime.now(timezone.utc)
@@ -1958,7 +2238,8 @@ class InMemoryStore:
         if fee_id:
             self._get_fee_for_org(fee_id=fee_id, org_id=org_id)
         records = [
-            payment for payment in self._payments_by_id.values()
+            payment
+            for payment in self._where(self._payments_by_id, organization_id=org_id)
             if payment.organization_id == org_id
             and (student_id is None or payment.student_id == student_id)
             and (fee_id is None or payment.fee_id == fee_id)
@@ -1977,7 +2258,11 @@ class InMemoryStore:
         return self._to_payment_public(payment), self.get_fee_public_for_org(fee_id=payment.fee_id, org_id=org_id)
 
     def get_fee_summary(self, *, org_id: str) -> FeeSummary:
-        fees = [fee for fee in self._fees_by_id.values() if fee.organization_id == org_id]
+        fees = [
+            fee
+            for fee in self._where(self._fees_by_id, organization_id=org_id)
+            if fee.organization_id == org_id
+        ]
         collected = sum(self._fee_paid_amount(fee.id) for fee in fees)
         outstanding = sum(
             max(0, round(fee.amount - self._fee_paid_amount(fee.id), 2))
@@ -2075,7 +2360,9 @@ class InMemoryStore:
         self.get_lead_for_org(lead_id=lead_id, org_id=org_id)
         records = [
             record
-            for record in self._ai_scores_by_id.values()
+            for record in self._where(
+                self._ai_scores_by_id, organization_id=org_id, lead_id=lead_id
+            )
             if record.organization_id == org_id and record.lead_id == lead_id
         ]
         if not records:
@@ -2244,10 +2531,21 @@ class InMemoryStore:
     ) -> list[AgentSessionRecord]:
         records = [
             record
-            for record in self._agent_sessions_by_id.values()
+            for record in self._where(
+                self._agent_sessions_by_id, organization_id=org_id, user_id=user_id
+            )
             if record.organization_id == org_id and record.user_id == user_id
         ]
         return sorted(records, key=lambda item: item.updated_at, reverse=True)[:limit]
+
+    def agent_session_ids_with_messages(self, *, org_id: str, user_id: str) -> set[str]:
+        """IDs of this user's sessions that contain at least one message."""
+        return {
+            message.session_id
+            for message in self._where(
+                self._agent_messages_by_id, organization_id=org_id, user_id=user_id
+            )
+        }
 
     def update_agent_session(
         self,
@@ -2280,9 +2578,9 @@ class InMemoryStore:
         if record is None:
             return False
         del self._agent_sessions_by_id[session_id]
-        for message_id, message in list(self._agent_messages_by_id.items()):
+        for message in self._where(self._agent_messages_by_id, session_id=session_id):
             if message.session_id == session_id:
-                del self._agent_messages_by_id[message_id]
+                del self._agent_messages_by_id[message.id]
         return True
 
     def append_agent_message(
@@ -2323,7 +2621,7 @@ class InMemoryStore:
             return []
         records = [
             message
-            for message in self._agent_messages_by_id.values()
+            for message in self._where(self._agent_messages_by_id, session_id=session_id)
             if message.session_id == session_id
         ]
         return sorted(records, key=lambda item: item.created_at)[-limit:]

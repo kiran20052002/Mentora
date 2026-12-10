@@ -118,6 +118,18 @@ class MongoRecordMap(MutableMapping[str, RecordT], Generic[RecordT]):
     def items(self) -> list[tuple[str, RecordT]]:
         return [(record.id, record) for record in self.values()]
 
+    def find_where(self, filters: dict[str, Any]) -> list[RecordT]:
+        """Fetch only the documents matching equality filters."""
+        query = {
+            ("_id" if field == "id" else field): _bson_value(value)
+            for field, value in filters.items()
+        }
+        records = []
+        for document in self.collection.find(query):
+            document["id"] = document.pop("_id")
+            records.append(self.record_type.model_validate(document))
+        return records
+
     def clear(self) -> None:
         self.collection.delete_many({})
 
@@ -407,6 +419,26 @@ class MongoStore(InMemoryStore):
             [("organization_id", 1), ("session_id", 1)]
         )
         database["payments"].create_index("receipt_number", unique=True)
+        database["payments"].create_index(
+            [("organization_id", 1), ("reverses_payment_id", 1)]
+        )
+        database["payments"].create_index("fee_id")
+        for collection_name, resource_field in (
+            ("leads", "contact_id"),
+            ("activities", "contact_id"),
+            ("activities", "lead_id"),
+            ("trials", "lead_id"),
+            ("attendance_sessions", "batch_id"),
+            ("tests", "batch_id"),
+            ("test_results", "student_id"),
+            ("agent_sessions", "user_id"),
+        ):
+            database[collection_name].create_index(
+                [("organization_id", 1), (resource_field, 1)]
+            )
+        database["agent_messages"].create_index(
+            [("session_id", 1), ("created_at", 1)]
+        )
         database["payments"].create_index(
             [("organization_id", 1), ("fee_id", 1), ("record_type", 1)]
         )
@@ -923,6 +955,20 @@ class MongoStore(InMemoryStore):
             raise NotFoundError("Notification not found.")
         document["id"] = document.pop("_id")
         return NotificationRecord.model_validate(document)
+
+    def mark_all_notifications_read(self, *, org_id: str, user_id: str) -> int:
+        result = self._notifications_by_id.collection.update_many(
+            {"organization_id": org_id, "user_id": user_id, "is_read": False},
+            {"$set": {"is_read": True, "read_at": datetime.now(timezone.utc)}},
+        )
+        return result.modified_count
+
+    def agent_session_ids_with_messages(self, *, org_id: str, user_id: str) -> set[str]:
+        return set(
+            self._agent_messages_by_id.collection.distinct(
+                "session_id", {"organization_id": org_id, "user_id": user_id}
+            )
+        )
 
     def save_reminder(self, record: ReminderRecord) -> ReminderRecord:
         document = _bson_value(record.model_dump(mode="python"))

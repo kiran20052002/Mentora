@@ -50,3 +50,10 @@ class ConvertLeadRequest(BaseModel):
 
     batch: str | None = Field(default=None, max_length=100)
     notes: str | None = Field(default=None, max_length=1000)
+
+
+class StudentUpdateRequest(BaseModel):
+    """Editable student fields: lifecycle status and tutor notes."""
+
+    lifecycle_status: StudentLifecycleStatus | None = None
+    notes: str | None = Field(default=None, max_length=1000)

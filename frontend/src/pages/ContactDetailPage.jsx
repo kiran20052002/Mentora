@@ -38,14 +38,74 @@ export function ContactDetailPage() {
     loadData()
   }, [loadData])
 
+  const [editing, setEditing] = useState(false)
+  const [editForm, setEditForm] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [actionError, setActionError] = useState('')
+
   const handleArchiveToggle = async () => {
     if (!contact) return
-    const updated = await apiRequest(`/contacts/${contact.id}`, {
-      method: 'PATCH',
-      token,
-      body: { is_archived: !contact.is_archived },
+    const archiving = !contact.is_archived
+    if (
+      archiving &&
+      !window.confirm(`Archive ${contact.parent_name}? You can restore the contact later.`)
+    ) {
+      return
+    }
+    setActionError('')
+    try {
+      const updated = await apiRequest(`/contacts/${contact.id}`, {
+        method: 'PATCH',
+        token,
+        body: { is_archived: archiving },
+      })
+      setContact(updated)
+    } catch (err) {
+      setActionError(err.message || 'Failed to update contact.')
+    }
+  }
+
+  const startEditing = () => {
+    setEditForm({
+      parent_name: contact.parent_name,
+      phone: contact.phone,
+      email: contact.email || '',
+      student_names: contact.student_names.join(', '),
+      notes: contact.notes || '',
     })
-    setContact(updated)
+    setActionError('')
+    setEditing(true)
+  }
+
+  const setEditField = (event) =>
+    setEditForm((current) => ({ ...current, [event.target.name]: event.target.value }))
+
+  const handleSaveEdit = async (event) => {
+    event.preventDefault()
+    setSaving(true)
+    setActionError('')
+    try {
+      const updated = await apiRequest(`/contacts/${contact.id}`, {
+        method: 'PATCH',
+        token,
+        body: {
+          parent_name: editForm.parent_name.trim(),
+          phone: editForm.phone.trim(),
+          email: editForm.email.trim() || null,
+          student_names: editForm.student_names
+            .split(',')
+            .map((name) => name.trim())
+            .filter(Boolean),
+          notes: editForm.notes.trim() || null,
+        },
+      })
+      setContact(updated)
+      setEditing(false)
+    } catch (err) {
+      setActionError(err.message || 'Failed to save contact.')
+    } finally {
+      setSaving(false)
+    }
   }
 
   const handleAddActivity = async (payload) => {
@@ -87,14 +147,90 @@ export function ContactDetailPage() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleArchiveToggle}
-          className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-        >
-          {contact.is_archived ? 'Restore contact' : 'Archive contact'}
-        </button>
+        <div className="flex flex-wrap gap-2">
+          {contact.is_archived ? null : (
+            <Link
+              to={`/leads?new=1&contact_id=${contact.id}`}
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-indigo-700"
+            >
+              + New inquiry
+            </Link>
+          )}
+          <button
+            type="button"
+            onClick={editing ? () => setEditing(false) : startEditing}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            {editing ? 'Cancel edit' : 'Edit contact'}
+          </button>
+          <button
+            type="button"
+            onClick={handleArchiveToggle}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            {contact.is_archived ? 'Restore contact' : 'Archive contact'}
+          </button>
+        </div>
       </div>
+
+      {actionError ? (
+        <div role="alert" className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
+          {actionError}
+        </div>
+      ) : null}
+
+      {contact.is_archived ? (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-800">
+          This contact is archived. Restore it to add new inquiries.
+        </p>
+      ) : null}
+
+      {editing && editForm ? (
+        <form
+          onSubmit={handleSaveEdit}
+          className="rounded-2xl bg-white p-6 shadow-sm border border-slate-200 space-y-4"
+        >
+          <h2 className="text-lg font-semibold text-slate-900">Edit contact</h2>
+          <div className="grid gap-4 sm:grid-cols-2">
+            {[
+              ['parent_name', 'Parent name', 'text', true],
+              ['phone', 'Phone', 'text', true],
+              ['email', 'Email (optional)', 'email', false],
+              ['student_names', 'Students (comma-separated)', 'text', false],
+            ].map(([name, label, type, required]) => (
+              <label key={name} className="block text-sm font-medium text-slate-700">
+                {label}
+                <input
+                  name={name}
+                  type={type}
+                  required={required}
+                  minLength={required ? (name === 'phone' ? 5 : 2) : undefined}
+                  value={editForm[name]}
+                  onChange={setEditField}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </label>
+            ))}
+          </div>
+          <label className="block text-sm font-medium text-slate-700">
+            Notes
+            <textarea
+              name="notes"
+              rows={2}
+              value={editForm.notes}
+              onChange={setEditField}
+              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+          </label>
+          <button
+            type="submit"
+            disabled={saving}
+            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
+          >
+            {saving ? 'Saving...' : 'Save changes'}
+          </button>
+        </form>
+      ) : null}
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6">

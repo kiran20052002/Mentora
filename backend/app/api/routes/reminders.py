@@ -11,7 +11,7 @@ router = APIRouter(prefix="/reminders", tags=["reminders"])
 
 
 @router.get("", response_model=list[ReminderRecord])
-async def list_reminders(
+def list_reminders(
     current_user: UserRecord = Depends(get_current_user),
 ) -> list[ReminderRecord]:
     return store.list_reminders(
@@ -25,7 +25,7 @@ async def list_reminders(
     response_model=ReminderRecord,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_fee_reminder(
+def create_fee_reminder(
     payload: FeeReminderCreateRequest,
     current_user: UserRecord = Depends(get_current_user),
 ) -> ReminderRecord:
@@ -37,7 +37,7 @@ async def create_fee_reminder(
 
 
 @router.get("/{reminder_id}", response_model=ReminderRecord)
-async def get_reminder(
+def get_reminder(
     reminder_id: str,
     current_user: UserRecord = Depends(get_current_user),
 ) -> ReminderRecord:

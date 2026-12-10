@@ -33,7 +33,7 @@ def _apply_settings_update(
 
 
 @router.get("/current", response_model=OrganizationPublic)
-async def get_current_org(
+def get_current_org(
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> OrganizationPublic:
     """Get the authenticated user's organization."""
@@ -41,7 +41,7 @@ async def get_current_org(
 
 
 @router.patch("/current/settings", response_model=OrganizationPublic)
-async def update_current_org_settings(
+def update_current_org_settings(
     payload: OrganizationSettingsUpdateRequest,
     _owner: UserRecord = Depends(require_owner),
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -52,7 +52,7 @@ async def update_current_org_settings(
 
 
 @router.get("/{org_id}", response_model=OrganizationPublic)
-async def get_org_by_id(
+def get_org_by_id(
     org: OrganizationRecord = Depends(get_scoped_organization),
 ) -> OrganizationPublic:
     """Get an organization by ID (only allowed for the user's own organization)."""
@@ -60,7 +60,7 @@ async def get_org_by_id(
 
 
 @router.patch("/{org_id}/settings", response_model=OrganizationPublic)
-async def update_org_settings_by_id(
+def update_org_settings_by_id(
     payload: OrganizationSettingsUpdateRequest,
     _owner: UserRecord = Depends(require_owner),
     org: OrganizationRecord = Depends(get_scoped_organization),

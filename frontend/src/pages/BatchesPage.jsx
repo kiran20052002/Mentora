@@ -86,7 +86,9 @@ export function BatchesPage() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  const handleDelete = async (batchId) => {
+  const handleDelete = async (batch) => {
+    if (!window.confirm(`Delete the batch "${batch.name}"? This cannot be undone.`)) return
+    const batchId = batch.id
     setError('')
     try {
       await apiRequest(`/batches/${batchId}`, { method: 'DELETE', token })
@@ -113,7 +115,9 @@ export function BatchesPage() {
     }
   }
 
-  const removeStudent = async (batchId, studentId) => {
+  const removeStudent = async (batchId, student) => {
+    if (!window.confirm(`Remove ${student.student_name} from this batch?`)) return
+    const studentId = student.id
     setError('')
     try {
       await apiRequest(`/batches/${batchId}/students/${studentId}`, {
@@ -191,7 +195,7 @@ export function BatchesPage() {
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <button type="button" onClick={() => handleEdit(batch)} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50">Edit</button>
-                  <button type="button" onClick={() => handleDelete(batch.id)} className="rounded-lg border border-red-200 px-3 py-1.5 text-sm font-medium text-red-700 hover:bg-red-50">Delete</button>
+                  <button type="button" onClick={() => handleDelete(batch)} className="rounded-lg border border-red-200 px-3 py-1.5 text-sm font-medium text-red-700 hover:bg-red-50">Delete</button>
                   <Link to={`/attendance?batch_id=${batch.id}`} className="rounded-lg border border-indigo-200 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-50">Attendance</Link>
                 </div>
                 <div className="flex flex-col gap-2 sm:flex-row">
@@ -206,11 +210,16 @@ export function BatchesPage() {
                   </select>
                   <button type="button" onClick={() => handleAssignment(batch.id)} disabled={!selectedStudents[batch.id] || batch.enrolled_student_count >= batch.capacity} className="rounded-lg bg-slate-900 px-3 py-2 text-sm font-medium text-white disabled:opacity-50">Assign</button>
                 </div>
+                {batch.enrolled_student_count >= batch.capacity ? (
+                  <p className="text-xs font-medium text-amber-700">
+                    This batch is full. Increase its capacity to assign more students.
+                  </p>
+                ) : null}
                 <ul className="divide-y divide-slate-100">
                   {members.map((student) => (
                     <li key={student.id} className="flex items-center justify-between gap-3 py-2 text-sm">
                       <span className="text-slate-700">{student.student_name}</span>
-                      <button type="button" onClick={() => removeStudent(batch.id, student.id)} className="text-xs font-medium text-red-700 hover:underline">Remove</button>
+                      <button type="button" onClick={() => removeStudent(batch.id, student)} className="text-xs font-medium text-red-700 hover:underline">Remove</button>
                     </li>
                   ))}
                   {members.length === 0 ? <li className="py-2 text-sm text-slate-500">No students assigned.</li> : null}

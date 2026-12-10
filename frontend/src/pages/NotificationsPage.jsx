@@ -77,17 +77,13 @@ export function NotificationsPage() {
     if (!unread.length) return
     setError('')
     try {
-      const updatedItems = await Promise.all(
-        unread.map((notification) =>
-          apiRequest(
-            `/notifications/${encodeURIComponent(notification.id)}/read`,
-            { method: 'PATCH', token },
-          ),
-        ),
-      )
-      const updatedById = new Map(updatedItems.map((item) => [item.id, item]))
+      // One request for all of them instead of one PATCH per notification.
+      await apiRequest('/notifications/read-all', { method: 'POST', token })
+      const readAt = new Date().toISOString()
       setNotifications((current) =>
-        current.map((item) => updatedById.get(item.id) || item),
+        current.map((item) =>
+          item.is_read ? item : { ...item, is_read: true, read_at: readAt },
+        ),
       )
       setUnreadCount(0)
     } catch (requestError) {

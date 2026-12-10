@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
-import { apiRequest } from '../lib/api'
+import { apiRequest, fetchAllPages } from '../lib/api'
+import { useDebouncedValue } from '../lib/useDebouncedValue'
+
+// Enrolled and Lost leads cannot be booked for a trial.
+const SCHEDULABLE_STAGES = ['Inquiry', 'Qualified', 'Trial']
 
 const TRIAL_STATUSES = ['Scheduled', 'Completed', 'Cancelled', 'No-show']
 const TRIAL_OUTCOMES = [
@@ -20,6 +24,8 @@ const STATUS_STYLES = {
 
 export function TrialsPage() {
   const { token } = useAuth()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const leadFilter = searchParams.get('lead_id') || ''
   const [trials, setTrials] = useState([])
   const [leads, setLeads] = useState([])
   const [viewMode, setViewMode] = useState('list')
@@ -30,7 +36,7 @@ export function TrialsPage() {
 
   // Schedule form state
   const [showScheduleForm, setShowScheduleForm] = useState(false)
-  const [leadId, setLeadId] = useState('')
+  const [leadId, setLeadId] = useState(leadFilter)
   const [scheduledDate, setScheduledDate] = useState('')
   const [scheduledTime, setScheduledTime] = useState('17:00')
   const [subject, setSubject] = useState('')
@@ -47,6 +53,8 @@ export function TrialsPage() {
   const [tutorFeedback, setTutorFeedback] = useState('')
   const [parentFeedback, setParentFeedback] = useState('')
   const [followUpDate, setFollowUpDate] = useState('')
+  const [savingOutcome, setSavingOutcome] = useState(false)
+  const debouncedSearch = useDebouncedValue(search.trim())
 
   const fetchTrials = useCallback(async () => {
     setLoading(true)
@@ -54,7 +62,8 @@ export function TrialsPage() {
     try {
       const params = new URLSearchParams()
       if (statusFilter) params.set('status', statusFilter)
-      if (search.trim()) params.set('search', search.trim())
+      if (debouncedSearch) params.set('search', debouncedSearch)
+      if (leadFilter) params.set('lead_id', leadFilter)
       const query = params.toString()
       const data = await apiRequest(`/trials${query ? `?${query}` : ''}`, { token })
       setTrials(data)
@@ -63,19 +72,39 @@ export function TrialsPage() {
     } finally {
       setLoading(false)
     }
-  }, [token, statusFilter, search])
+  }, [token, statusFilter, debouncedSearch, leadFilter])
 
   const fetchLeads = useCallback(async () => {
     try {
-      const data = await apiRequest('/leads?limit=100', { token })
-      setLeads(data.items)
-      if (data.items.length > 0) {
-        setLeadId((prev) => prev || data.items[0].id)
-      }
+      const items = (await fetchAllPages('/leads', { token })).filter((lead) =>
+        SCHEDULABLE_STAGES.includes(lead.stage)
+      )
+      items.sort((a, b) => a.student_name.localeCompare(b.student_name))
+      setLeads(items)
+      setLeadId((prev) =>
+        prev && items.some((lead) => lead.id === prev) ? prev : items[0]?.id || ''
+      )
     } catch {
-      // Non-fatal
+      // Non-fatal: the form explains that a lead is needed.
     }
   }, [token])
+
+  // Pre-fill the subject from the selected lead (still editable).
+  useEffect(() => {
+    const lead = leads.find((item) => item.id === leadId)
+    if (lead) setSubject(lead.subject)
+  }, [leadId, leads])
+
+  const openOutcome = (trial) => {
+    setOutcomeTrial(trial)
+    setOutcomeStatus(trial.status === 'No-show' ? 'No-show' : 'Completed')
+    setAttendance(trial.attendance ?? trial.status !== 'No-show')
+    setOutcome(trial.outcome || 'interested')
+    setTutorFeedback(trial.tutor_feedback || '')
+    setParentFeedback(trial.parent_feedback || '')
+    setFollowUpDate(trial.follow_up_date || '')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
 
   useEffect(() => {
     fetchTrials()
@@ -117,6 +146,7 @@ export function TrialsPage() {
   }
 
   const handleStatusChange = async (trialId, nextStatus) => {
+    if (nextStatus === 'Cancelled' && !window.confirm('Cancel this trial class?')) return
     setError('')
     try {
       const updated = await apiRequest(`/trials/${trialId}`, {
@@ -134,6 +164,7 @@ export function TrialsPage() {
     event.preventDefault()
     if (!outcomeTrial) return
     setError('')
+    setSavingOutcome(true)
     try {
       const updated = await apiRequest(`/trials/${outcomeTrial.id}/outcome`, {
         method: 'POST',
@@ -156,6 +187,8 @@ export function TrialsPage() {
       setFollowUpDate('')
     } catch (err) {
       setError(err.message || 'Failed to record trial outcome.')
+    } finally {
+      setSavingOutcome(false)
     }
   }
 
@@ -225,7 +258,8 @@ export function TrialsPage() {
           <h2 className="text-lg font-semibold text-slate-900">Schedule Trial Class</h2>
           {leads.length === 0 ? (
             <p className="text-sm text-amber-700">
-              Create a student lead first before scheduling a trial.
+              No leads can be scheduled. Trials can be booked for leads in the
+              Inquiry, Qualified, or Trial stage.
             </p>
           ) : (
             <>
@@ -375,7 +409,10 @@ export function TrialsPage() {
               <select
                 id="outcome-status"
                 value={outcomeStatus}
-                onChange={(e) => setOutcomeStatus(e.target.value)}
+                onChange={(e) => {
+                  setOutcomeStatus(e.target.value)
+                  if (e.target.value === 'No-show') setAttendance(false)
+                }}
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
               >
                 <option value="Completed">Completed</option>
@@ -418,7 +455,8 @@ export function TrialsPage() {
           <label className="inline-flex items-center gap-2 text-sm text-slate-700">
             <input
               type="checkbox"
-              checked={attendance}
+              checked={attendance && outcomeStatus !== 'No-show'}
+              disabled={outcomeStatus === 'No-show'}
               onChange={(e) => setAttendance(e.target.checked)}
             />
             Student attended the trial class
@@ -453,11 +491,25 @@ export function TrialsPage() {
 
           <button
             type="submit"
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 cursor-pointer"
+            disabled={savingOutcome}
+            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
           >
-            Save outcome
+            {savingOutcome ? 'Saving...' : 'Save outcome'}
           </button>
         </form>
+      ) : null}
+
+      {leadFilter ? (
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm text-indigo-800">
+          Showing trials for one lead.
+          <button
+            type="button"
+            onClick={() => setSearchParams({}, { replace: true })}
+            className="font-semibold underline cursor-pointer"
+          >
+            Show all trials
+          </button>
+        </div>
       ) : null}
 
       <div className="flex flex-wrap gap-3">
@@ -576,13 +628,15 @@ export function TrialsPage() {
                     {trial.outcome ? trial.outcome.replace('_', ' ') : '—'}
                   </td>
                   <td className="px-4 py-3 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setOutcomeTrial(trial)}
-                      className="text-xs font-semibold text-indigo-600 hover:underline cursor-pointer"
-                    >
-                      Record outcome
-                    </button>
+                    {trial.status === 'Cancelled' ? null : (
+                      <button
+                        type="button"
+                        onClick={() => openOutcome(trial)}
+                        className="text-xs font-semibold text-indigo-600 hover:underline cursor-pointer"
+                      >
+                        {trial.outcome ? 'Edit outcome' : 'Record outcome'}
+                      </button>
+                    )}
                     {trial.status === 'Scheduled' ? (
                       <button
                         type="button"

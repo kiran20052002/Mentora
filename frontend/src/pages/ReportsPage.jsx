@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { apiRequest, downloadAnalyticsCsv } from '../lib/api'
+import { localDateString, monthStartString } from '../lib/format'
 
-const today = new Date().toISOString().slice(0, 10)
-const monthStart = `${today.slice(0, 7)}-01`
+// Local dates (toISOString() is UTC and shows yesterday in IST before 5:30 AM).
+const today = localDateString()
+const monthStart = monthStartString()
 const reportOptions = [
   { value: 'lead_sources', label: 'Lead source conversion' },
   { value: 'fees', label: 'Fee collection' },

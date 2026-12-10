@@ -78,6 +78,23 @@ class AIDraftPublic(AIDraftRecord):
     model_config = ConfigDict(from_attributes=True)
 
 
+DraftTone = Literal["warm", "professional", "brief"]
+
+
+class FollowUpDraftRequest(BaseModel):
+    """Optional tutor guidance for generating a follow-up email."""
+
+    tone: DraftTone = "warm"
+    instructions: str | None = Field(default=None, max_length=500)
+
+    @field_validator("instructions")
+    @classmethod
+    def strip_instructions(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+
 class AIDraftUpdateRequest(BaseModel):
     subject: str = Field(..., min_length=2, max_length=200)
     body: str = Field(..., min_length=2, max_length=8000)
@@ -221,6 +238,18 @@ class AgentMessageRecord(BaseModel):
     role: Literal["user", "agent"]
     text: str
     created_at: datetime
+
+
+class AgentSessionRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=80)
+
+    @field_validator("title")
+    @classmethod
+    def strip_title(cls, value: str) -> str:
+        value = " ".join(value.split())
+        if not value:
+            raise ValueError("Title cannot be empty.")
+        return value
 
 
 class AgentSessionDetail(BaseModel):

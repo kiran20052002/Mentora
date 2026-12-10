@@ -50,6 +50,7 @@ class LeadPublic(BaseModel):
     contact_id: str
     contact_name: str | None = None
     contact_phone: str | None = None
+    student_id: str | None = None
     student_name: str
     grade: str
     subject: str
@@ -117,3 +118,5 @@ class PaginatedLeadsResponse(BaseModel):
     page: int
     limit: int
     total_pages: int
+    # Leads per stage for the same search/source filters, ignoring the stage filter.
+    stage_counts: dict[str, int] = Field(default_factory=dict)

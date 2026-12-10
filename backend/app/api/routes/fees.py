@@ -33,7 +33,7 @@ payments_router = APIRouter(prefix="/payments", tags=["payments"])
 
 
 @fees_router.get("", response_model=list[FeePublic])
-async def list_fees(
+def list_fees(
     student_id: str | None = Query(default=None),
     status_filter: FeeStatus | None = Query(default=None, alias="status"),
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -46,7 +46,7 @@ async def list_fees(
 
 
 @fees_router.post("", response_model=FeePublic, status_code=status.HTTP_201_CREATED)
-async def create_fee(
+def create_fee(
     payload: FeeCreateRequest,
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -55,14 +55,14 @@ async def create_fee(
 
 
 @fees_router.get("/summary", response_model=FeeSummary)
-async def fee_summary(
+def fee_summary(
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> FeeSummary:
     return store.get_fee_summary(org_id=current_org.id)
 
 
 @fees_router.get("/{fee_id}", response_model=FeePublic)
-async def get_fee(
+def get_fee(
     fee_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> FeePublic:
@@ -74,7 +74,7 @@ async def get_fee(
     response_model=PaymentPublic,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_payment(
+def create_payment(
     fee_id: str,
     payload: PaymentCreateRequest,
     current_user: UserRecord = Depends(get_current_user),
@@ -89,7 +89,7 @@ async def create_payment(
 
 
 @router.get("/students/{student_id}/fees", response_model=list[FeePublic])
-async def student_fees(
+def student_fees(
     student_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> list[FeePublic]:
@@ -97,7 +97,7 @@ async def student_fees(
 
 
 @payments_router.get("", response_model=list[PaymentPublic])
-async def list_payments(
+def list_payments(
     student_id: str | None = Query(default=None),
     fee_id: str | None = Query(default=None),
     from_date: date | None = Query(default=None),
@@ -124,7 +124,7 @@ async def list_payments(
     response_model=PaymentPublic,
     status_code=status.HTTP_201_CREATED,
 )
-async def reverse_payment(
+def reverse_payment(
     payment_id: str,
     payload: PaymentReversalRequest,
     current_user: UserRecord = Depends(get_current_user),
@@ -139,7 +139,7 @@ async def reverse_payment(
 
 
 @payments_router.get("/{payment_id}/receipt")
-async def payment_receipt(
+def payment_receipt(
     payment_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> Response:

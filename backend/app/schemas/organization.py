@@ -1,3 +1,4 @@
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
@@ -58,6 +59,30 @@ class OrganizationSettingsUpdateRequest(BaseModel):
         if len(stripped) < 2:
             raise ValueError("Organization name must be at least 2 characters.")
         return stripped
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        candidate = value.strip()
+        try:
+            ZoneInfo(candidate)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                "Timezone must be a valid IANA name such as Asia/Kolkata or UTC."
+            ) from exc
+        return candidate
+
+    @field_validator("currency")
+    @classmethod
+    def validate_currency(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        code = value.strip().upper()
+        if len(code) != 3 or not code.isalpha():
+            raise ValueError("Currency must be a 3-letter ISO code such as INR or USD.")
+        return code
 
 
 OrgRole = Literal["owner", "member"]

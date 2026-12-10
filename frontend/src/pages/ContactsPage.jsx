@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { apiRequest } from '../lib/api'
+import { useDebouncedValue } from '../lib/useDebouncedValue'
 
 export function ContactsPage() {
   const { token } = useAuth()
@@ -21,33 +22,37 @@ export function ContactsPage() {
   const [studentNames, setStudentNames] = useState('')
   const [notes, setNotes] = useState('')
   const [submitting, setSubmitting] = useState(false)
-
-  const fetchContacts = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const params = new URLSearchParams({
-        page: String(page),
-        limit: '10',
-        archived: archivedFilter,
-      })
-      if (search.trim()) {
-        params.set('search', search.trim())
-      }
-      const data = await apiRequest(`/contacts?${params.toString()}`, { token })
-      setContacts(data.items)
-      setTotal(data.total)
-      setTotalPages(data.total_pages)
-    } catch (err) {
-      setError(err.message || 'Failed to load contacts.')
-    } finally {
-      setLoading(false)
-    }
-  }, [token, page, archivedFilter, search])
+  const [refreshKey, setRefreshKey] = useState(0)
+  const debouncedSearch = useDebouncedValue(search.trim())
 
   useEffect(() => {
-    fetchContacts()
-  }, [fetchContacts])
+    // `active` drops responses that arrive after a newer search/page was requested.
+    let active = true
+    setLoading(true)
+    const params = new URLSearchParams({
+      page: String(page),
+      limit: '10',
+      archived: archivedFilter,
+    })
+    if (debouncedSearch) params.set('search', debouncedSearch)
+    apiRequest(`/contacts?${params.toString()}`, { token })
+      .then((data) => {
+        if (!active) return
+        setContacts(data.items)
+        setTotal(data.total)
+        setTotalPages(data.total_pages)
+        setError('')
+      })
+      .catch((err) => {
+        if (active) setError(err.message || 'Failed to load contacts.')
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [token, page, archivedFilter, debouncedSearch, refreshKey])
 
   const handleCreate = async (event) => {
     event.preventDefault()
@@ -76,7 +81,7 @@ export function ContactsPage() {
       setNotes('')
       setShowForm(false)
       setPage(1)
-      await fetchContacts()
+      setRefreshKey((key) => key + 1)
     } catch (err) {
       setError(err.message || 'Failed to create contact.')
     } finally {

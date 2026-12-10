@@ -16,7 +16,7 @@ router = APIRouter(prefix="/contacts", tags=["contacts"])
 
 
 @router.get("", response_model=PaginatedContactsResponse)
-async def list_contacts(
+def list_contacts(
     search: str | None = Query(default=None),
     archived: bool | None = Query(default=False),
     page: int = Query(default=1, ge=1),
@@ -41,7 +41,7 @@ async def list_contacts(
 
 
 @router.post("", response_model=ContactPublic, status_code=status.HTTP_201_CREATED)
-async def create_contact(
+def create_contact(
     payload: ContactCreateRequest,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> ContactPublic:
@@ -50,7 +50,7 @@ async def create_contact(
 
 
 @router.get("/{contact_id}", response_model=ContactPublic)
-async def get_contact(
+def get_contact(
     contact_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> ContactPublic:
@@ -61,7 +61,7 @@ async def get_contact(
 
 
 @router.patch("/{contact_id}", response_model=ContactPublic)
-async def update_contact(
+def update_contact(
     contact_id: str,
     payload: ContactUpdateRequest,
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -73,7 +73,7 @@ async def update_contact(
 
 
 @router.get("/{contact_id}/activities", response_model=list[ActivityPublic])
-async def list_contact_activities(
+def list_contact_activities(
     contact_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> list[ActivityPublic]:
@@ -89,7 +89,7 @@ async def list_contact_activities(
     response_model=ActivityPublic,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_contact_activity(
+def create_contact_activity(
     contact_id: str,
     payload: ActivityCreateRequest,
     current_user: UserRecord = Depends(get_current_user),

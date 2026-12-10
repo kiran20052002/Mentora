@@ -2,9 +2,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { StageBadge } from '../components/StageBadge'
 import { useAuth } from '../context/AuthContext'
-import { apiRequest } from '../lib/api'
-
-const PIPELINE_STAGES = ['Inquiry', 'Qualified', 'Trial', 'Enrolled', 'Lost']
+import { apiRequest, fetchAllPages } from '../lib/api'
+import { LEAD_STAGES as PIPELINE_STAGES, canTransition, stageOptionsFor } from '../lib/leadStages'
 
 export function PipelinePage() {
   const { token } = useAuth()
@@ -12,6 +11,7 @@ export function PipelinePage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [draggedLeadId, setDraggedLeadId] = useState(null)
+  const [movingLeadId, setMovingLeadId] = useState(null)
 
   const [pendingLostMove, setPendingLostMove] = useState(null)
   const [lostReason, setLostReason] = useState('')
@@ -20,8 +20,7 @@ export function PipelinePage() {
     setLoading(true)
     setError('')
     try {
-      const data = await apiRequest('/leads?limit=100', { token })
-      setLeads(data.items)
+      setLeads(await fetchAllPages('/leads', { token }))
     } catch (err) {
       setError(err.message || 'Failed to load pipeline.')
     } finally {
@@ -35,6 +34,7 @@ export function PipelinePage() {
 
   const executeTransition = async (leadId, targetStage, reason = null) => {
     setError('')
+    setMovingLeadId(leadId)
     try {
       const updated = await apiRequest(`/leads/${leadId}/stage`, {
         method: 'PATCH',
@@ -47,13 +47,25 @@ export function PipelinePage() {
       setLeads((prev) =>
         prev.map((item) => (item.id === leadId ? updated : item))
       )
+      return true
     } catch (err) {
       setError(err.message || 'Invalid stage transition.')
+      return false
+    } finally {
+      setMovingLeadId(null)
     }
   }
 
   const handleMoveRequest = (lead, targetStage) => {
     if (!lead || lead.stage === targetStage) return
+    if (!canTransition(lead.stage, targetStage)) {
+      setError(
+        lead.stage === 'Enrolled'
+          ? `${lead.student_name} is already enrolled and cannot be moved.`
+          : `${lead.student_name} cannot move from ${lead.stage} to ${targetStage}.`
+      )
+      return
+    }
     if (targetStage === 'Lost') {
       setPendingLostMove({ leadId: lead.id, studentName: lead.student_name })
       setLostReason('')
@@ -65,9 +77,11 @@ export function PipelinePage() {
   const handleConfirmLost = async (event) => {
     event.preventDefault()
     if (!pendingLostMove) return
-    await executeTransition(pendingLostMove.leadId, 'Lost', lostReason.trim())
-    setPendingLostMove(null)
-    setLostReason('')
+    const moved = await executeTransition(pendingLostMove.leadId, 'Lost', lostReason.trim())
+    if (moved) {
+      setPendingLostMove(null)
+      setLostReason('')
+    }
   }
 
   return (
@@ -158,9 +172,12 @@ export function PipelinePage() {
                   {stageLeads.map((lead) => (
                     <article
                       key={lead.id}
-                      draggable
+                      draggable={lead.stage !== 'Enrolled' && movingLeadId !== lead.id}
                       onDragStart={() => setDraggedLeadId(lead.id)}
-                      className="rounded-xl bg-white p-3 shadow-sm border border-slate-200 space-y-2 cursor-grab active:cursor-grabbing"
+                      onDragEnd={() => setDraggedLeadId(null)}
+                      className={`rounded-xl bg-white p-3 shadow-sm border border-slate-200 space-y-2 ${
+                        lead.stage === 'Enrolled' ? '' : 'cursor-grab active:cursor-grabbing'
+                      } ${movingLeadId === lead.id ? 'opacity-60' : ''}`}
                     >
                       <Link
                         to={`/leads/${lead.id}`}
@@ -182,10 +199,11 @@ export function PipelinePage() {
                       <select
                         aria-label={`Move ${lead.student_name} stage`}
                         value={lead.stage}
+                        disabled={lead.stage === 'Enrolled' || movingLeadId === lead.id}
                         onChange={(e) => handleMoveRequest(lead, e.target.value)}
-                        className="w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700"
+                        className="w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700 disabled:opacity-60"
                       >
-                        {PIPELINE_STAGES.map((opt) => (
+                        {stageOptionsFor(lead.stage).map((opt) => (
                           <option key={opt} value={opt}>
                             {opt}
                           </option>

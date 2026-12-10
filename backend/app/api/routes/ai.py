@@ -3,6 +3,8 @@ from fastapi import APIRouter, Depends, Query, status
 from app.api.deps import get_current_organization, get_current_user
 from app.repositories.store import store
 from app.schemas.ai import (
+    AgentSessionRenameRequest,
+    FollowUpDraftRequest,
     AIDraftPublic,
     AIDraftUpdateRequest,
     AgentRequest,
@@ -31,7 +33,7 @@ router = APIRouter(prefix="/ai", tags=["ai"])
     "/leads/{lead_id}/score",
     response_model=LeadScorePublic,
 )
-async def get_lead_score(
+def get_lead_score(
     lead_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> LeadScorePublic:
@@ -43,7 +45,7 @@ async def get_lead_score(
     response_model=LeadScorePublic,
     status_code=status.HTTP_201_CREATED,
 )
-async def score_lead(
+def score_lead(
     lead_id: str,
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -73,7 +75,7 @@ async def explain_lead_score(
     "/leads/{lead_id}/score/override",
     response_model=LeadScorePublic,
 )
-async def override_lead_score(
+def override_lead_score(
     lead_id: str,
     payload: LeadScoreOverrideRequest,
     current_user: UserRecord = Depends(get_current_user),
@@ -91,7 +93,7 @@ async def override_lead_score(
     "/leads/{lead_id}/score/dismiss",
     response_model=LeadScorePublic,
 )
-async def dismiss_lead_score(
+def dismiss_lead_score(
     lead_id: str,
     payload: LeadScoreDismissRequest,
     current_user: UserRecord = Depends(get_current_user),
@@ -112,18 +114,21 @@ async def dismiss_lead_score(
 )
 async def create_follow_up_draft(
     lead_id: str,
+    payload: FollowUpDraftRequest | None = None,
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> AIDraftPublic:
+    """Generate a parent follow-up email; optional tone and tutor instructions."""
     return await ai_service.create_follow_up_draft(
         lead_id=lead_id,
         org_id=current_org.id,
         user=current_user,
+        request=payload,
     )
 
 
 @router.patch("/drafts/{draft_id}", response_model=AIDraftPublic)
-async def edit_email_draft(
+def edit_email_draft(
     draft_id: str,
     payload: AIDraftUpdateRequest,
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -136,7 +141,7 @@ async def edit_email_draft(
 
 
 @router.get("/drafts", response_model=list[AIDraftPublic])
-async def list_email_drafts(
+def list_email_drafts(
     lead_id: str | None = None,
     student_id: str | None = None,
     status_filter: DraftStatus | None = Query(default=None, alias="status"),
@@ -154,15 +159,24 @@ async def list_email_drafts(
 
 
 @router.get("/drafts/{draft_id}", response_model=AIDraftPublic)
-async def get_email_draft(
+def get_email_draft(
     draft_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> AIDraftPublic:
     return store.get_ai_draft_for_org(draft_id=draft_id, org_id=current_org.id)
 
 
+@router.post("/drafts/{draft_id}/reopen", response_model=AIDraftPublic)
+def reopen_email_draft(
+    draft_id: str,
+    current_org: OrganizationRecord = Depends(get_current_organization),
+) -> AIDraftPublic:
+    """Move an approved-but-unsent or failed email back to editable draft."""
+    return ai_service.reopen_draft(draft_id=draft_id, org_id=current_org.id)
+
+
 @router.post("/drafts/{draft_id}/approve", response_model=AIDraftPublic)
-async def approve_email_draft(
+def approve_email_draft(
     draft_id: str,
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -175,7 +189,7 @@ async def approve_email_draft(
 
 
 @router.post("/drafts/{draft_id}/send", response_model=AIDraftPublic)
-async def send_approved_email_draft(
+def send_approved_email_draft(
     draft_id: str,
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> AIDraftPublic:
@@ -224,7 +238,7 @@ async def create_fee_reminder_draft(
     "/retention/insights",
     response_model=list[RetentionInsightPublic],
 )
-async def list_retention_insights(
+def list_retention_insights(
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> list[RetentionInsightPublic]:
     records = store.list_ai_retention_insights_for_org(
@@ -238,7 +252,7 @@ async def list_retention_insights(
     "/retention/insights/generate",
     response_model=list[RetentionInsightPublic],
 )
-async def generate_retention_insights(
+def generate_retention_insights(
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> list[RetentionInsightPublic]:
     records = ai_service.generate_retention_insights(org_id=current_org.id)
@@ -249,7 +263,7 @@ async def generate_retention_insights(
     "/retention/insights/{insight_id}/feedback",
     response_model=RetentionInsightPublic,
 )
-async def submit_retention_feedback(
+def submit_retention_feedback(
     insight_id: str,
     payload: RetentionFeedbackRequest,
     current_user: UserRecord = Depends(get_current_user),
@@ -303,7 +317,7 @@ async def mentora_agent_chat(
 
 
 @router.post("/sessions", response_model=AgentSessionPublic, status_code=status.HTTP_201_CREATED)
-async def create_agent_session(
+def create_agent_session(
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> AgentSessionPublic:
@@ -319,7 +333,7 @@ async def create_agent_session(
 
 
 @router.get("/sessions", response_model=list[AgentSessionPublic])
-async def list_agent_sessions(
+def list_agent_sessions(
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
 ) -> list[AgentSessionPublic]:
@@ -327,11 +341,40 @@ async def list_agent_sessions(
         org_id=current_org.id,
         user_id=current_user.id,
     )
-    return [AgentSessionPublic.model_validate(record) for record in records]
+    # Hide sessions that were opened but never used, so history only shows real chats.
+    used = store.agent_session_ids_with_messages(
+        org_id=current_org.id, user_id=current_user.id
+    )
+    return [
+        AgentSessionPublic.model_validate(record)
+        for record in records
+        if record.id in used
+    ]
+
+
+@router.patch("/sessions/{session_id}", response_model=AgentSessionPublic)
+def rename_agent_session(
+    session_id: str,
+    payload: AgentSessionRenameRequest,
+    current_user: UserRecord = Depends(get_current_user),
+    current_org: OrganizationRecord = Depends(get_current_organization),
+) -> AgentSessionPublic:
+    """Rename one of the current user's conversations."""
+    session = store.get_agent_session(
+        session_id=session_id,
+        org_id=current_org.id,
+        user_id=current_user.id,
+    )
+    if session is None:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Agent session not found.")
+    record = store.update_agent_session(session_id=session_id, title=payload.title)
+    return AgentSessionPublic.model_validate(record)
 
 
 @router.get("/sessions/{session_id}", response_model=AgentSessionDetail)
-async def get_agent_session(
+def get_agent_session(
     session_id: str,
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
@@ -357,7 +400,7 @@ async def get_agent_session(
 
 
 @router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_agent_session(
+def delete_agent_session(
     session_id: str,
     current_user: UserRecord = Depends(get_current_user),
     current_org: OrganizationRecord = Depends(get_current_organization),
