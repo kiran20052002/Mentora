@@ -1,8 +1,40 @@
+# Environment and secrets
 .env
-.venv
-__pycache__
+.env.*
+!.env.example
+!.env.*.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.python-version
+celerybeat-schedule
+
+# JavaScript/Node
 node_modules/
 dist/
 build/
-*.pyc
-.python-version
+.vite/
+.vitest-cache/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local logs and coverage
+*.log
+coverage/
+coverage.xml

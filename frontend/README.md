@@ -1,5 +1,16 @@
 # React + Vite
 
+## Environment
+
+Set the backend URL in `frontend/.env`:
+
+```env
+VITE_API_BASE_URL=http://127.0.0.1:8000
+```
+
+Use `frontend/.env.example` as a template. Restart the Vite development server
+after changing environment variables.
+
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
 Currently, two official plugins are available:

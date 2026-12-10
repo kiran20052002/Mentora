@@ -1,5 +1,12 @@
-export const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000'
+const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL
+
+if (!configuredApiBaseUrl) {
+  throw new Error(
+    'VITE_API_BASE_URL is not configured. Add it to frontend/.env.'
+  )
+}
+
+export const API_BASE_URL = configuredApiBaseUrl.replace(/\/+$/, '')
 
 export async function apiRequest(path, options = {}) {
   const { token, body, headers = {}, ...rest } = options
